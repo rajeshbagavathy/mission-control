@@ -24,10 +24,10 @@ DNS for `optionedge.site` is a Route 53 zone on the older AWS login, not in this
 
 EventBridge Scheduler in `ap-south-1`, timezone `Asia/Kolkata`:
 
-- Start at 08:00, Monday to Friday: `cron(0 8 ? * MON-FRI *)`
-- Stop at 18:00, Monday to Friday: `cron(0 18 ? * MON-FRI *)`
+- Start at 08:00, Monday to Friday only: `cron(0 8 ? * MON-FRI *)`
+- Stop at 18:00, every day including Saturday and Sunday: `cron(0 18 ? * * *)`
 
-The schedules can start and stop only this instance. A stop does not run on Sunday, so a box left running over the weekend stays up until Monday 18:00.
+The schedules can start and stop only this instance. It does not start on Saturday or Sunday. If it is running on a weekend, the daily 18:00 stop still shuts it down.
 
 At 08:05 IST on weekdays, cron restarts the app so the morning data wipe still runs if a process was left over:
 

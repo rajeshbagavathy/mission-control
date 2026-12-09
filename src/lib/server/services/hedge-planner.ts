@@ -4,7 +4,6 @@ import type { AlgoBroker, ExecutableStrategy, Execution, ExecutionLeg } from "@/
 import { filled, legSign } from "@/lib/analytics/positions";
 import { addDays, istDate, istMinute, istToMs } from "@/lib/analytics/time";
 import { getBrokers, getExecutionInfo, getLiveExecutions, getStrategyExecutionConfig, squareOffExecutions } from "@/lib/server/algotest/client";
-import { kindFor } from "@/lib/server/brokers";
 import { kvGet, kvSet, loadMarginSnapshots } from "@/lib/server/db";
 import { closeCandidates, planEarlyClose, type CloseCandidate, type EarlyCloseDecision, type EarlyClosePlan } from "@/lib/server/services/early-close";
 import { accountFunds } from "@/lib/server/services/funds";
@@ -24,7 +23,7 @@ import { getSettings, linkedGroupOf } from "@/lib/server/services/settings";
  *
  * Hard rules (do not relax without an explicit product change):
  * 1. At most MAX_HEDGE_BATCHES (3) hedge buy strategies per account per day.
- * 2. Day's hedge-lot limit is split across those ≤3 batches (e.g. 56 → 20+18+18).
+ * 2. Day's hedge-lot limit is split across those ≤3 batches (e.g. 50 → 20+15+15, 35 → 20+8+7).
  * 3. Global AlgoTest hedge credits ≤ hedgeReserve (default 9 = 3 accounts × 3).
  * 4. Place a batch only while the upcoming entry is short; stop when it fits — do not
  *    drain remaining lot capacity just to "use" strategies (that burns credits and
@@ -50,10 +49,11 @@ const FIRST_BATCH = 20;
 /** Max hedge buy strategies (AlgoTest credits) per account per day. */
 export const MAX_HEDGE_BATCHES = 3;
 
-/** Hedge lots per day at the account's default lot ratio: Muthu (XTS baseline) 50; Indra/Saranya 40. */
-function baseHedgeLimit(b: AlgoBroker): number {
-  return kindFor(b.broker) === "xts" ? 50 : 40;
-}
+/**
+ * Muthu (XTS at 1x) is the hedge-lot baseline. Every other account gets the same baseline
+ * times its lot ratio: 0.7x → 35, 0.5x → 25. Not scaled against each broker's own default ratio.
+ */
+export const BASE_HEDGE_LOTS_AT_1X = 50;
 
 /** The ratio the account trades at today: its latest activation run today, else its Settings ratio. */
 export function tradingLotRatio(b: AlgoBroker): number {
@@ -63,12 +63,12 @@ export function tradingLotRatio(b: AlgoBroker): number {
 }
 
 /**
- * The base limit scaled with the lot ratio, so an account trading 0.25x instead of 0.5x hedges half
- * as much. Linked accounts are one account across brokers, so they share one limit.
+ * Hedge lots for today = Muthu's 1x baseline × this account's lot ratio.
+ * Linked accounts are one account across brokers, so they share one limit.
  */
 export function defaultHedgeLimit(b: AlgoBroker): number {
   const members = linkedGroupOf(b._id)?.length ?? 1;
-  return Math.ceil((baseHedgeLimit(b) * tradingLotRatio(b)) / defaultLotRatio(b.broker) / members - 1e-9);
+  return Math.ceil((BASE_HEDGE_LOTS_AT_1X * tradingLotRatio(b)) / members - 1e-9);
 }
 
 /** Non-expiry margins are lower, so the same capital carries more lots - and more of them need a hedge. */
@@ -397,6 +397,10 @@ export interface HedgeBatch {
   executionId: string | null;
   freeAfter: number | null;
   freed: number | null;
+  /** Open sell lots when this batch was activated — used to detect SL/exits before unwinding. */
+  openSellLotsAtPlace?: number;
+  /** Set when we squared this hedge off because the book became solvent again. */
+  unwoundAt?: string | null;
 }
 
 /** Hedged margin per lot from AlgoTest's calculator: unhedged × (sells + CE/PE buys) / (sells alone). */
@@ -431,6 +435,8 @@ export interface HedgeAccount {
   earlyClose?: EarlyClosePlan | null; // the latest suggestion logged, one per entry
   earlyCloseArmed?: string | null; // "HH:mm" entry seen short on the last pass in the close window; closes on the next short pass
   earlyCloseLog?: EarlyCloseDecision[]; // every early-close decision today, oldest first
+  /** "HH:mm" entry seen short on the last pass; place hedge only on the next short pass (flicker/SL race). */
+  hedgeArmed?: string | null;
   /** Proactive ladder for the current/last short entry. */
   capacityPlan?: CapacityPlan | null;
   /** Structured journal of forecast → hedge → early-close → outcome (Hedges UI). */
@@ -970,6 +976,66 @@ function clearStaleNoBenefitStop(acc: HedgeAccount) {
   acc.stopped = null;
 }
 
+function openSellLots(slots: Slot[]): number {
+  return slots.filter((s) => s.open).reduce((sum, s) => sum + s.lots, 0);
+}
+
+/** Live hedge executions we activated that still have open legs. */
+function openPlacedHedges(acc: HedgeAccount, executions: Execution[]): HedgeBatch[] {
+  return acc.placed.filter((p) => {
+    if (p.mode !== "live" || p.ok === false || p.unwoundAt || !p.executionId) return false;
+    const e = executions.find((x) => x._id === p.executionId);
+    return !!e && e.legs.some((l) => filled(l.entry_trade) && !filled(l.exit_trade));
+  });
+}
+
+/**
+ * If open sells dropped since we hedged (SL/exit) and the upcoming entry now fits naked,
+ * square off our hedge buys — free margin after a hedge fill is inflated by those buys, so we
+ * only unwind when the sell book actually changed.
+ */
+async function unwindHedgesIfSolvent(
+  acc: HedgeAccount,
+  slots: Slot[],
+  executions: Execution[],
+  forEntry: string,
+  nakedNeeded: number,
+  usable: number,
+  freeNow: number,
+): Promise<void> {
+  if (nakedNeeded > usable) return;
+  const sellsNow = openSellLots(slots);
+  const open = openPlacedHedges(acc, executions).filter((p) => {
+    const atPlace = p.openSellLotsAtPlace;
+    return atPlace === undefined || sellsNow < atPlace;
+  });
+  if (!open.length) return;
+  const ids = open.map((p) => p.executionId!).filter(Boolean);
+  const what = open.map((p) => `${p.strategy} × ${p.lots}`).join("; ");
+  try {
+    await squareOffExecutions(acc.brokerId, ids);
+    const at = new Date().toISOString();
+    for (const p of open) p.unwoundAt = at;
+    appendCapacityLog(acc, {
+      entry: forEntry,
+      step: "fits",
+      detail: `unwound hedge after sells exited: ${what}`,
+      needed: nakedNeeded,
+      usable,
+      freeAfter: freeNow,
+      lots: open.reduce((s, p) => s + p.lots, 0),
+      strategies: open.map((p) => p.strategy),
+    });
+    log(
+      acc,
+      `unwound hedge for ${forEntry}: ${what} — open sells ${sellsNow} (was ≥${Math.min(...open.map((p) => p.openSellLotsAtPlace ?? sellsNow + 1))}); ${rupees(nakedNeeded)} now fits in ${rupees(usable)} usable`,
+      "warn",
+    );
+  } catch (err) {
+    log(acc, `unwind hedge for ${forEntry} failed: ${err instanceof Error ? err.message : String(err)}`, "warn");
+  }
+}
+
 async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Execution[], mode: HedgeMode, now: number) {
   const acc: HedgeAccount = (store.accounts[b._id] ??= {
     brokerId: b._id,
@@ -1057,6 +1123,7 @@ async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Executi
 
   if (fitsNow) {
     acc.earlyCloseArmed = null;
+    acc.hedgeArmed = null;
     if (acc.capacityPlan?.entry === forEntry && !acc.capacityPlan.fits) {
       setCapacityPlan(acc, {
         entry: forEntry,
@@ -1076,6 +1143,11 @@ async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Executi
         usable,
         freeAfter: f,
       });
+    }
+    // Naked fit + fewer open sells than at hedge place → SL/exit freed the book; drop orphan hedges.
+    if (mode === "live") {
+      const nakedNeeded = marginNeeded(lots, 0, unhedged, null);
+      await unwindHedgesIfSolvent(acc, slots, executions, forEntry, nakedNeeded, f * BUFFER, f);
     }
     // Stop when the entry fits — do not burn more AlgoTest hedge credits as "spare cover".
     return;
@@ -1135,8 +1207,19 @@ async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Executi
   }
   if (retrying && retrying.lots > left) retrying.lots = left;
 
+  // Two-pass arm (same idea as early-close): one short tick only arms; next short tick places.
+  if (!retrying && mode === "live") {
+    if (acc.hedgeArmed && acc.hedgeArmed !== forEntry) acc.hedgeArmed = null;
+    if (acc.hedgeArmed !== forEntry) {
+      acc.hedgeArmed = forEntry;
+      log(acc, `hedge armed for ${forEntry}: short ${rupees(needed - usable)}; confirming next pass before placing`);
+      return;
+    }
+  }
+
   const dte = dteOf(upcoming[0], executions);
   const strategyName = dte === null ? null : hedgeStrategyName(upcoming[0].ticker, dte);
+  const sellsNow = openSellLots(slots);
   const batch: HedgeBatch = retrying ?? {
     index,
     lots: acc.batches[index],
@@ -1154,6 +1237,7 @@ async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Executi
     executionId: null,
     freeAfter: null,
     freed: null,
+    openSellLotsAtPlace: sellsNow,
   };
   if (!retrying) acc.placed.push(batch);
   batch.attempts++;
@@ -1161,21 +1245,47 @@ async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Executi
 
   if (mode === "dry-run") {
     log(acc, `DRY RUN: would activate ${batch.strategy} × ${batch.lots} lots now (batch ${index + 1}/${MAX_HEDGE_BATCHES}) - ${why}`);
+    acc.hedgeArmed = null;
     return;
   }
   try {
     if (!strategyName) throw new Error(`can't tell whether ${upcoming[0].name} trades expiry day`);
-    if (f <= 0) throw new Error(`no free margin left to pay for the hedge (${rupees(f)})`);
+    // Fresh free read right before activate — abort if the book became solvent (e.g. SL).
+    cached = undefined;
+    const fNow = await free();
+    if (fNow === null) throw new Error("free margin unavailable at activate");
+    const usableNow = fNow * BUFFER;
+    const neededNow = marginNeeded(lots, spareCover(acc, mode, slots), unhedged, hedgedPerLot(acc, false));
+    if (neededNow <= usableNow) {
+      batch.ok = false;
+      batch.error = "aborted: entry fits before activate";
+      acc.hedgeArmed = null;
+      log(acc, `hedge batch ${index + 1} aborted: ${lots} lots now fit in ${rupees(usableNow)} usable (was short)`, "warn");
+      appendCapacityLog(acc, {
+        entry: forEntry,
+        step: "fits",
+        detail: `aborted hedge activate — now fits in ${rupees(usableNow)} usable`,
+        forecastLots: lots,
+        needed: neededNow,
+        usable: usableNow,
+        freeAfter: fNow,
+      });
+      return;
+    }
+    if (fNow <= 0) throw new Error(`no free margin left to pay for the hedge (${rupees(fNow)})`);
     const strategy = await hedgeStrategy(strategyName);
     batch.strategyId = strategy._id;
     batch.ok = null;
     batch.error = null;
-    batch.freeBefore = f;
+    batch.freeBefore = fNow;
+    batch.openSellLotsAtPlace = openSellLots(slots);
     await activateWithLots(strategy, b._id, batch.lots);
+    acc.hedgeArmed = null;
     log(acc, `activated ${strategyName} × ${batch.lots} lots (batch ${index + 1}/${MAX_HEDGE_BATCHES}) - ${why}`, "warn");
   } catch (err) {
     batch.ok = false;
     batch.error = err instanceof Error ? err.message : String(err);
+    acc.hedgeArmed = null;
     log(acc, `hedge batch ${index + 1} (${batch.lots} lots) not placed: ${batch.error}`, "warn");
   }
 }

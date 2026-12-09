@@ -2,6 +2,7 @@ import "server-only";
 
 import { istDate, istMinute, istToMs } from "@/lib/analytics/time";
 import type { Execution } from "@/lib/algotest/types";
+import { ensureBrokersLoggedIn } from "@/lib/server/algotest/broker-login";
 import { getLiveExecutions, getPlan } from "@/lib/server/algotest/client";
 import { kvGet, kvSet } from "@/lib/server/db";
 import { HEDGE_NAME } from "@/lib/server/services/hedge-planner";
@@ -452,18 +453,24 @@ export async function runAutoActivation(): Promise<void> {
       return;
     }
 
+    const brokerIds = [...new Set(s.assignments.flatMap((a) => a.brokerIds))];
+    const logins = await ensureBrokersLoggedIn(brokerIds);
+    for (const r of logins) {
+      if (r.deferred) continue;
+      const key = `logged-out|${r.id}`;
+      if (r.ok) {
+        s.warned = s.warned.filter((k) => k !== key);
+        if (r.signedIn) log(s, "info", `${r.alias} signed in on AlgoTest.`);
+        continue;
+      }
+      if (s.warned.includes(key)) continue;
+      s.warned.push(key);
+      log(s, "warn", `${r.alias} could not be signed in on AlgoTest - ${r.error ?? "unknown error"}. Skipping it until the next attempt succeeds.`);
+    }
+
     const previews = await Promise.all(
       s.assignments.map(async (a) => ({ assignment: a, preview: await previewActivation(a.portfolioId, a.ratios) })),
     );
-
-    for (const { assignment, preview } of previews) {
-      for (const acc of preview.accounts.filter((x) => assignment.brokerIds.includes(x.id) && !x.loggedIn)) {
-        const key = `logged-out|${acc.id}`;
-        if (s.warned.includes(key)) continue;
-        s.warned.push(key);
-        log(s, "warn", `${acc.alias} is logged out of AlgoTest - skipping it until it's logged in again.`);
-      }
-    }
 
     const cursors = { free: usage.free, exits: exitTimes(executions) };
     const perAssignment = previews.map(({ assignment, preview }) => {

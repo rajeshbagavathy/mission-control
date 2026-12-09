@@ -42,15 +42,21 @@ async function call(path: string, body: Record<string, unknown>, token?: string)
   return out;
 }
 
-async function login(): Promise<BrokerSession> {
-  const clientCode = env("FIVEPAISA_CLIENT_CODE");
+/** The RequestToken AlgoTest's 5paisa Xstream confirm exchanges after its login redirect. */
+export async function fivepaisaRequestToken(): Promise<string> {
   const step1 = await call("/TOTPLogin", {
-    Email_ID: clientCode,
+    Email_ID: env("FIVEPAISA_CLIENT_CODE"),
     TOTP: totp(env("FIVEPAISA_TOTP_SECRET")),
     PIN: env("FIVEPAISA_PIN"),
   });
   const requestToken = step1.RequestToken as string | undefined;
-  if (!requestToken) throw new BrokerApiError(`5paisa TOTP login failed: ${String(step1.Message ?? JSON.stringify(step1).slice(0, 200))}`);
+  if (!requestToken) throw new BrokerApiError(`5paisa TOTP login failed: ${String(step1.Message ?? "no RequestToken")}`);
+  return requestToken;
+}
+
+async function login(): Promise<BrokerSession> {
+  const clientCode = env("FIVEPAISA_CLIENT_CODE");
+  const requestToken = await fivepaisaRequestToken();
 
   const step2 = await call("/GetAccessToken", {
     RequestToken: requestToken,

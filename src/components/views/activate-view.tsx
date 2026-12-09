@@ -1,6 +1,6 @@
 "use client";
 
-import { CheckCircle2, ExternalLink, Rocket, Search, XCircle } from "lucide-react";
+import { CheckCircle2, ExternalLink, KeyRound, Rocket, Search, XCircle } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -35,6 +35,19 @@ interface ActivationResponse {
   runs: ActivationRun[];
 }
 
+interface AlgoBrokerLoginResult {
+  id: string;
+  alias: string;
+  ok: boolean;
+  signedIn: boolean;
+  error?: string;
+}
+
+/** Matches AlgoTest Broker.Firstock / Broker.FivePaisa (XTS). Xstream needs a separate undertaking. */
+function canSignInOnAlgo(brokerType: string): boolean {
+  return brokerType === "Firstock" || brokerType === "FivePaisa";
+}
+
 const ratioLabel = (r: number) => `${r}x`;
 
 type Session = "morning" | "afternoon" | "all";
@@ -56,6 +69,7 @@ export function ActivateView() {
   const [ratios, setRatios] = useState<Record<string, number>>({});
   const [confirming, setConfirming] = useState(false);
   const [activating, setActivating] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
   const [sessionChoice, setSessionChoice] = useState<Session | null>(null);
 
   const params = new URLSearchParams(portfolio ? { portfolio } : {});
@@ -70,7 +84,7 @@ export function ActivateView() {
   const rows = preview?.strategies.filter((s) => inSession(s.entry, session)) ?? [];
   const sessionCount = (s: Session) => preview?.strategies.filter((x) => inSession(x.entry, s)).length ?? 0;
 
-  const chosen = preview?.accounts.filter((a) => a.loggedIn && selected.includes(a.id)) ?? [];
+  const chosen = preview?.accounts.filter((a) => selected.includes(a.id)) ?? [];
   const aliasOf = new Map((preview?.accounts ?? []).map((a) => [a.id, a.alias]));
   // A linked account's strategies are split between its brokers; picking only one leaves the other's share out.
   const partnerMissing = chosen.flatMap((a) => a.linkedWith.filter((id) => !chosen.some((c) => c.id === id)).map((id) => ({ a, partner: id })));
@@ -113,11 +127,37 @@ export function ActivateView() {
     }
   }
 
+  async function signInBrokers() {
+    setSigningIn(true);
+    try {
+      const fromPreview = preview?.accounts.filter((a) => canSignInOnAlgo(a.brokerType)).map((a) => a.id);
+      const { results } = await send<{ results: AlgoBrokerLoginResult[] }>("/api/algotest/broker-login", "POST", {
+        brokerIds: fromPreview?.length ? fromPreview : undefined,
+      });
+      const signedIn = results.filter((r) => r.signedIn);
+      const already = results.filter((r) => r.ok && !r.signedIn);
+      const failed = results.filter((r) => !r.ok);
+      if (signedIn.length) toast.success(`Signed in on AlgoTest: ${signedIn.map((r) => r.alias).join(", ")}`);
+      else if (already.length && !failed.length) toast.success("Already signed in on AlgoTest");
+      if (failed.length) {
+        toast.error(failed.map((r) => `${r.alias}: ${r.error ?? "failed"}`).join("; "));
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSigningIn(false);
+      mutate();
+    }
+  }
+
+  const signInTargets = preview?.accounts.filter((a) => canSignInOnAlgo(a.brokerType)) ?? [];
+  const needSignIn = signInTargets.some((a) => !a.loggedIn);
+
   return (
     <>
       <PageHeader
         title="Activate portfolio"
-        description="Paste a portfolio link, select accounts, Activate. That account gets this portfolio; auto-activate stays on for the rest as slots free up. Use a different link for a different portfolio on other accounts."
+        description="Paste a portfolio link, select accounts, Activate. Use Sign in on AlgoTest for the two Firstock accounts and Muthu 5paisa XTS (My Brokers step). Auto-activate stays on for the rest as slots free up."
       />
 
       <Card className="mb-4">
@@ -139,6 +179,36 @@ export function ActivateView() {
               Load
             </Button>
           </form>
+        </CardContent>
+      </Card>
+
+      <Card className="mb-4">
+        <CardHeader>
+          <CardTitle className="text-base">AlgoTest broker login</CardTitle>
+          <CardDescription>
+            Signs in the Firstock accounts and Muthu 5paisa XTS on AlgoTest&apos;s My Brokers page. Firstock uses the stored password and the
+            same authenticator code as Settings. 5paisa XTS is the one-click login. Saranya&apos;s Xstream account is not included.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center gap-3">
+          <Button variant="outline" onClick={signInBrokers} disabled={signingIn || activating}>
+            <KeyRound />
+            {signingIn ? "Signing in…" : "Sign in on AlgoTest"}
+          </Button>
+          {preview ? (
+            <span className="text-sm text-muted-foreground">
+              {needSignIn
+                ? `Needs login: ${signInTargets
+                    .filter((a) => !a.loggedIn)
+                    .map((a) => a.alias)
+                    .join(", ")}`
+                : signInTargets.length
+                  ? `Already logged in: ${signInTargets.map((a) => a.alias).join(", ")}`
+                  : "Load a portfolio to see which accounts this covers"}
+            </span>
+          ) : (
+            <span className="text-sm text-muted-foreground">Works without a portfolio loaded — signs in every Firstock and 5paisa XTS account.</span>
+          )}
         </CardContent>
       </Card>
 
@@ -175,14 +245,13 @@ export function ActivateView() {
                     key={a.id}
                     className={cn(
                       "flex items-center gap-3 rounded-lg border px-3 py-2 text-sm",
-                      selected.includes(a.id) && a.loggedIn && "border-primary/60 bg-primary/5",
-                      !a.loggedIn && "opacity-60",
+                      selected.includes(a.id) && "border-primary/60 bg-primary/5",
+                      !a.loggedIn && "border-amber-500/40",
                     )}
                   >
-                    <label className={cn("flex items-center gap-3", a.loggedIn ? "cursor-pointer" : "cursor-not-allowed")}>
+                    <label className="flex cursor-pointer items-center gap-3">
                       <Checkbox
-                        checked={a.loggedIn && selected.includes(a.id)}
-                        disabled={!a.loggedIn}
+                        checked={selected.includes(a.id)}
                         onCheckedChange={(v) => toggle(a.id, v === true)}
                       />
                       <span className="font-medium">{a.alias}</span>
@@ -206,7 +275,7 @@ export function ActivateView() {
                         ))}
                     </ToggleGroup>
                     <Badge variant="outline" className={a.loggedIn ? "text-emerald-400" : "text-amber-400"}>
-                      {a.loggedIn ? "logged in" : "logged out"}
+                      {a.loggedIn ? "logged in" : canSignInOnAlgo(a.brokerType) ? "use Sign in above" : "log in on AlgoTest"}
                     </Badge>
                     {a.linkedWith.length > 0 && (
                       <Badge variant="outline" className="text-sky-400" title="One account split across brokers: each strategy goes to one of them">
@@ -318,8 +387,7 @@ export function ActivateView() {
                 )}
                 {partnerMissing.map(({ a, partner }) => (
                   <span key={`${a.id}|${partner}`} className="text-sm text-amber-400">
-                    {a.alias} is linked with {aliasOf.get(partner) ?? partner}, which isn&apos;t selected{" "}
-                    {preview.accounts.find((x) => x.id === partner)?.loggedIn ? "" : "(logged out) "}- its share of the strategies
+                    {a.alias} is linked with {aliasOf.get(partner) ?? partner}, which isn&apos;t selected - its share of the strategies
                     won&apos;t be activated
                   </span>
                 ))}
@@ -360,6 +428,16 @@ export function ActivateView() {
                     {late.length > 0 && (
                       <span className="text-amber-400">
                         {late.length} of them are past their entry time and will enter immediately.
+                      </span>
+                    )}
+                    {chosen.some((a) => !a.loggedIn) && (
+                      <span>
+                        {chosen
+                          .filter((a) => !a.loggedIn)
+                          .map((a) => a.alias)
+                          .join(", ")}{" "}
+                        {chosen.filter((a) => !a.loggedIn).length === 1 ? "is" : "are"} signed in on AlgoTest before the strategies
+                        start.
                       </span>
                     )}
                     <span>

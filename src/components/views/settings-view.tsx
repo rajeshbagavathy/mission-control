@@ -289,8 +289,8 @@ export function SettingsView() {
             <CardTitle>Hedge lot limit</CardTitle>
             <CardDescription>
               Most hedge lots per account per day, counting every hedge execution in AlgoTest (including ones placed by hand). Placed
-              as 20 lots first, then chunks of up to 15. Leave blank to follow the lot ratio traded today (50 at 1x for the XTS
-              account, 30 at 0.5x for the others, so 0.25x is half of that).
+              as 20 lots first, then the rest across up to two more batches. Leave blank to follow Muthu&apos;s 1x baseline of 50:
+              an account at 0.7x gets 35, at 0.5x gets 25.
             </CardDescription>
           </CardHeader>
           <CardContent>

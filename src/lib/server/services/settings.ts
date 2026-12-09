@@ -14,7 +14,7 @@ export interface AppSettings {
   hedgeMode: "off" | "dry-run" | "live";
   /** Square off the suggested early closes ahead of an entry that won't fit (needs hedge mode Live); off = suggest only. */
   autoEarlyClose: boolean;
-  /** Most hedge lots per broker _id per day. Missing = 50 for Muthu (XTS baseline), 40 for Indra/Saranya, scaled with the lot ratio traded today. */
+  /** Most hedge lots per broker _id per day. Missing = 50 × today's lot ratio (Muthu 1x → 50, 0.7x → 35). */
   hedgeLimits: Record<string, number>;
   /** Broker _ids that are one account split across brokers: each strategy goes to one of them, and they share one hedge limit. */
   linkedAccounts: string[][];

@@ -11,6 +11,7 @@ import {
   saveStrategyExecutionConfig,
   startExecution,
 } from "@/lib/server/algotest/client";
+import { ensureBrokersLoggedIn } from "@/lib/server/algotest/broker-login";
 import { executionTimes } from "@/lib/server/algotest/prices";
 import { kindFor } from "@/lib/server/brokers";
 import { kvGet, kvSet } from "@/lib/server/db";
@@ -264,6 +265,12 @@ export async function activatePortfolio(
   g.__portfolioActivationSince = Date.now();
   try {
     if (!deployWindowOpen()) throw new Error("AlgoTest only accepts activations between 08:00 and 15:40 IST.");
+
+    const logins = await ensureBrokersLoggedIn(brokerIds, { force: true });
+    const failedLogin = logins.filter((r) => !r.ok);
+    if (failedLogin.length) {
+      throw new Error(`Couldn't sign in on AlgoTest: ${failedLogin.map((r) => `${r.alias}: ${r.error}`).join("; ")}`);
+    }
 
     // Recomputed here so anything activated since the preview is still skipped.
     const preview = await previewActivation(portfolioId, ratios);

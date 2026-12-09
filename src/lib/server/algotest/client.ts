@@ -39,7 +39,16 @@ function headers(s: AlgoSession, json: boolean): HeadersInit {
   };
 }
 
-async function call<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+function redacted(text: string, secrets: string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length < 4) continue;
+    out = out.split(secret).join("[redacted]");
+  }
+  return out;
+}
+
+async function call<T>(path: string, init: { method?: string; body?: unknown; safePath?: string; redact?: string[] } = {}): Promise<T> {
   const send = async (s: AlgoSession) =>
     fetch(`${API}${path}`, {
       method: init.method ?? "GET",
@@ -53,8 +62,39 @@ async function call<T>(path: string, init: { method?: string; body?: unknown } =
   if (res.status === 401 || res.status === 422) {
     res = await send(await refreshSession());
   }
-  if (!res.ok) throw new AlgoApiError(res.status, path, await res.text());
+  if (!res.ok) throw new AlgoApiError(res.status, init.safePath ?? path.split("?")[0], redacted(await res.text(), init.redact ?? []));
   return (await res.json()) as T;
+}
+
+/**
+ * Broker Setup → My Brokers. These are the requests the confirm page makes after Login.
+ * 5paisa XTS "Continue without TOTP" posts an empty body. Firstock is a GET whose query
+ * carries the account password and the 6-digit authenticator code; neither is logged.
+ */
+export function confirmXtsLogin(brokerId: string): Promise<{ msg?: string }> {
+  return call(`/broker_login/xts_confirm/${brokerId}`, { method: "POST", body: {} });
+}
+
+export function confirmFivepaisaLogin(brokerId: string, requestToken: string): Promise<{ msg?: string }> {
+  return call(`/broker_login/fivepaisa_confirm/${brokerId}`, {
+    method: "POST",
+    body: { RequestToken: requestToken },
+    redact: [requestToken],
+  });
+}
+
+export async function confirmFirstockLogin(brokerId: string, password: string, code: string): Promise<{ msg?: string }> {
+  const q = new URLSearchParams({ password, totp: code });
+  const safePath = `/broker_login/firstock_confirm/${brokerId}`;
+  try {
+    return await call(`/broker_login/firstock_confirm/${brokerId}?${q}`, {
+      safePath,
+      redact: [password, code, encodeURIComponent(password), encodeURIComponent(code)],
+    });
+  } catch (err) {
+    if (err instanceof AlgoApiError) throw err;
+    throw new AlgoApiError(0, safePath, "the login request failed before AlgoTest replied");
+  }
 }
 
 export async function getBrokers(opts: { includeHidden?: boolean } = {}): Promise<AlgoBroker[]> {
