@@ -1,0 +1,16 @@
+---
+description: Deploy Mission Control to EC2 only after GitHub is updated
+alwaysApply: true
+---
+
+# Deploy via GitHub, then EC2
+
+Never ship code to EC2 via ad-hoc S3/tarball copies of source as the primary path.
+
+Required order for any production deploy:
+
+1. Commit and **push to GitHub** (`origin`) first.
+2. On EC2 (`/opt/mission-control`): `git fetch` + `git pull` (or reset to the pushed SHA).
+3. Build on the instance, then restart the app only if the build succeeds.
+
+Do not leave EC2 running uncommitted or GitHub-ahead local patches.
