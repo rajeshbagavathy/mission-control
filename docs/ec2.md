@@ -106,45 +106,26 @@ Editing `/opt/mission-control/.env.local` does not update Parameter Store. After
 
 ## Deploy an update
 
-Build on the instance. Do not copy `node_modules`, `.next`, `data`, or env files over the live ones.
+Always **push to GitHub first**, then pull on the instance and build there. Do not deploy by copying local trees or S3 source tarballs as the primary path. Leave `/opt/mission-control/.env.local` and `/opt/mission-control/data` in place (both are gitignored).
 
-On the laptop, from the parent of this repository:
+On the laptop:
 
 ```bash
-COPYFILE_DISABLE=1 tar -czf /tmp/mc-update.tgz \
-  --exclude node_modules \
-  --exclude .next \
-  --exclude data \
-  --exclude .discovery \
-  --exclude .git \
-  --exclude .env.local \
-  --exclude '.env' \
-  mission-control
+git push origin main
 ```
 
-Copy that archive to the instance with Systems Manager (Session Manager, or Run Command). Then on the instance:
+On the instance (`/opt/mission-control` is a git checkout of `https://github.com/rajeshbagavathy/mission-control.git`):
 
 ```bash
-rm -rf /tmp/mc-new
-mkdir -p /tmp/mc-new
-tar -xzf /tmp/mc-update.tgz -C /tmp/mc-new
-rm -rf /opt/mission-control/src /opt/mission-control/public
-cp -a /tmp/mc-new/mission-control/src /opt/mission-control/src
-cp -a /tmp/mc-new/mission-control/public /opt/mission-control/public
-cp -a /tmp/mc-new/mission-control/package.json \
-      /tmp/mc-new/mission-control/package-lock.json \
-      /tmp/mc-new/mission-control/next.config.ts \
-      /tmp/mc-new/mission-control/tsconfig.json \
-      /tmp/mc-new/mission-control/eslint.config.mjs \
-      /tmp/mc-new/mission-control/components.json \
-      /opt/mission-control/
-chown -R ubuntu:ubuntu /opt/mission-control/src /opt/mission-control/public \
-  /opt/mission-control/package.json /opt/mission-control/package-lock.json
-sudo -u ubuntu bash -lc 'cd /opt/mission-control && npm install --no-audit --no-fund && NODE_OPTIONS=--max-old-space-size=1536 npm run build'
+cd /opt/mission-control
+sudo -u ubuntu git -c safe.directory=/opt/mission-control fetch origin main
+sudo -u ubuntu git -c safe.directory=/opt/mission-control reset --hard origin/main
+# npm ci / npm install only when package-lock.json changed
+sudo -u ubuntu bash -lc 'cd /opt/mission-control && NODE_OPTIONS=--max-old-space-size=1536 npm run build'
 systemctl restart mission-control
 ```
 
-Leave `/opt/mission-control/.env.local` and `/opt/mission-control/data` in place. `npm install` is only required when `package-lock.json` changed. The production build on this instance usually takes several minutes and uses swap.
+The production build on this instance usually takes several minutes and uses swap.
 
 Check after restart:
 
