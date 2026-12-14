@@ -22,9 +22,9 @@ import { getSettings, linkedGroupOf } from "@/lib/server/services/settings";
  * account. Each batch is one AlgoTest execution (credit).
  *
  * Hard rules (do not relax without an explicit product change):
- * 1. No per-account strategy cap: hedges are placed whenever an entry is short, bounded only by rule 2.
- * 2. Total hedge lots live on an account never exceed its day's hedge-lot limit (batches: 20 first, then ~limit/3).
- * 3. (Removed) the global hedge-credit reserve no longer blocks hedging.
+ * 1. At most MAX_HEDGE_BATCHES (3) hedge buy strategies per account per day.
+ * 2. Day's hedge-lot limit is split across those ≤3 batches (e.g. 50 → 20+15+15, 35 → 20+8+7).
+ * 3. Global AlgoTest hedge credits ≤ hedgeReserve (default 9 = 3 accounts × 3).
  * 4. Place a batch only while the upcoming entry is short; stop when it fits — do not
  *    drain remaining lot capacity just to "use" strategies (that burns credits and
  *    starves portfolio activations).
@@ -176,20 +176,23 @@ function gateFromParts(
       earlyClose,
     };
   }
-  // No per-account strategy cap any more: only the day's hedge-lot limit bounds hedging.
-  if (used < limit) {
+  const strategiesLeft = Math.max(0, MAX_HEDGE_BATCHES - activations);
+  if (used < limit && strategiesLeft > 0) {
     return {
       used,
       limit,
       stopped: null,
       canPlaceMore: true,
       allowLotCut: false,
-      reason: `hedge lots still available (${used}/${limit}, ${activations} strategies)`,
+      reason: `hedge lots still available (${used}/${limit}, ${activations}/${MAX_HEDGE_BATCHES} strategies)`,
       entry,
       earlyClose,
     };
   }
-  const exhausted = `hedge lot limit reached (${used}/${limit})`;
+  const exhausted =
+    strategiesLeft <= 0
+      ? `hedge strategy cap reached (${activations}/${MAX_HEDGE_BATCHES}; ${used}/${limit} lots)`
+      : `hedge lot limit reached (${used}/${limit})`;
   // Hedge capacity exhausted — wait for early-close before allowing lot cuts.
   if (earlyClose === "pending") {
     return {
@@ -258,7 +261,7 @@ async function buildLotCutGates(ctx?: { brokers?: AlgoBroker[]; executions?: Exe
       limit,
       stopped,
       acc.capacityPlan,
-      activations,
+      budget.ok ? activations : MAX_HEDGE_BATCHES,
     );
     out.set(b._id, budget.ok ? gate : { ...gate, reason: budget.detail });
   }
@@ -572,9 +575,20 @@ function spareCover(acc: HedgeAccount, mode: HedgeMode, slots: Slot[]): number {
   return Math.max(0, hedgeLots - openSells);
 }
 
+/** A hedge strategy that has fully exited (every leg entered and exited) has released its AlgoTest credit. */
+function hedgeExited(e: Execution): boolean {
+  return e.legs.length > 0 && e.legs.every((l) => filled(l.entry_trade) && filled(l.exit_trade));
+}
+
+/**
+ * Hedge strategies holding a credit right now: not failed, not fully exited, not squared off by us.
+ * AlgoTest frees a credit when a strategy exits, so exited/unwound hedges don't count against the caps.
+ */
 function liveHedgeExecutions(acc: HedgeAccount, executions: Execution[]): Execution[] {
   const unwound = new Set(acc.placed.filter((p) => p.unwoundAt && p.executionId).map((p) => p.executionId));
-  return executions.filter((e) => e.broker === acc.brokerId && HEDGE_NAME.test(e.name) && slotState(e) !== "failed" && !unwound.has(e._id));
+  return executions.filter(
+    (e) => e.broker === acc.brokerId && HEDGE_NAME.test(e.name) && slotState(e) !== "failed" && !hedgeExited(e) && !unwound.has(e._id),
+  );
 }
 
 /**
@@ -605,6 +619,11 @@ function hedgeActivationCount(acc: HedgeAccount, mode: HedgeMode, executions: Ex
   return Math.max(ours.length, hedges.length + pendingOurs);
 }
 
+/** Hard stop: this account already has MAX_HEDGE_BATCHES buy strategies today. */
+function atStrategyCap(acc: HedgeAccount, mode: HedgeMode, executions: Execution[]): boolean {
+  return hedgeActivationCount(acc, mode, executions) >= MAX_HEDGE_BATCHES;
+}
+
 /** Same default as auto-activation; read from KV to avoid a circular import. */
 function hedgeReserveSetting(): number {
   const raw = kvGet<{ hedgeReserve?: number; config?: { hedgeReserve?: number } }>("auto_activation");
@@ -615,63 +634,56 @@ function hedgeReserveSetting(): number {
 /** Hedge activations today across all accounts (AlgoTest list + our in-flight batches not listed yet). */
 function hedgesTodayCount(executions: Execution[], store: HedgeStore): number {
   const today = istDate();
-  const listed = new Set(
-    executions.filter((e) => HEDGE_NAME.test(e.name) && e.creation_ts.slice(0, 10) === today).map((e) => e._id),
+  // Credits in use right now: hedge strategies we squared off or that have exited are already released.
+  const unwound = new Set(
+    Object.values(store.accounts).flatMap((a) => a.placed.filter((p) => p.unwoundAt && p.executionId).map((p) => p.executionId)),
   );
-  let n = listed.size;
+  const todays = executions.filter((e) => HEDGE_NAME.test(e.name) && e.creation_ts.slice(0, 10) === today);
+  const known = new Set(todays.map((e) => e._id)); // everything AlgoTest lists, live or exited
+  let n = todays.filter((e) => slotState(e) !== "failed" && !hedgeExited(e) && !unwound.has(e._id)).length;
   for (const acc of Object.values(store.accounts)) {
     for (const p of acc.placed) {
-      if (p.mode !== "live" || p.ok === false) continue;
-      if (!p.executionId || !listed.has(p.executionId)) n += 1;
+      if (p.mode !== "live" || p.ok === false || p.unwoundAt) continue;
+      // Only batches AlgoTest doesn't list yet (just activated) still need counting by hand.
+      if (!p.executionId || !known.has(p.executionId)) n += 1;
     }
   }
   return n;
 }
 
 /**
- * Whether we may open one more hedge buy strategy right now. Product rule (operator decision): the only
- * limit is the account's hedge-lot limit, enforced by planBatches/`left`; there is no per-account strategy
- * cap and no global credit reserve, so a short entry can always be hedged while lots remain.
+ * Whether we may open one more hedge buy strategy right now.
+ * Enforces per-account 3 and the global hedgeReserve credit budget.
  */
 function canPlaceHedgeStrategy(
-  _acc: HedgeAccount,
-  _mode: HedgeMode,
-  _executions: Execution[],
-  _store: HedgeStore,
+  acc: HedgeAccount,
+  mode: HedgeMode,
+  executions: Execution[],
+  store: HedgeStore,
 ): { ok: true } | { ok: false; detail: string } {
+  const activations = hedgeActivationCount(acc, mode, executions);
+  if (activations >= MAX_HEDGE_BATCHES) {
+    return { ok: false, detail: `account strategy cap ${activations}/${MAX_HEDGE_BATCHES}` };
+  }
+  const reserve = hedgeReserveSetting();
+  const today = hedgesTodayCount(executions, store);
+  if (today >= reserve) {
+    return { ok: false, detail: `global hedge credit budget ${today}/${reserve}` };
+  }
   return { ok: true };
 }
 
-/** Batch sizes still to place: the first of the day is FIRST_BATCH, then steps of about a third of the limit. */
-export function hedgeChunks(left: number, first: boolean, limit: number): number[] {
-  let rest = Math.max(0, Math.floor(left));
-  const out: number[] = [];
-  if (first && rest > 0) {
-    const size = Math.min(FIRST_BATCH, rest);
-    out.push(size);
-    rest -= size;
-  }
-  const step = Math.max(5, Math.ceil(limit / 3));
-  while (rest > 0) {
-    const size = Math.min(step, rest);
-    out.push(size);
-    rest -= size;
-  }
-  return out;
-}
-
-/** Batch sizes for the day: those already placed (still live), then what's left under the hedge-lot limit. */
+/** Batch sizes for the day: those already placed, then what's left under the lot + strategy caps. */
 async function planBatches(acc: HedgeAccount, limit: number, mode: HedgeMode, executions: Execution[], cache: Record<string, number>) {
   const placed = activeBatches(acc, mode).map((p) => p.lots);
   const used = await hedgeLotsOn(acc, mode, executions, cache);
   const activations = hedgeActivationCount(acc, mode, executions);
+  const strategyLeft = Math.max(0, MAX_HEDGE_BATCHES - activations);
   acc.limit = limit;
   // Prefer FIRST_BATCH only on the account's first hedge of the day.
   const first = activations === 0 && used === 0;
-  const left = Math.max(0, limit - used);
-  acc.batches = [...placed, ...hedgeChunks(left, first, limit)];
-  // strategyLeft is kept for callers; it only reflects whether any lots remain.
-  return { used, left, activations, strategyLeft: left > 0 ? Number.MAX_SAFE_INTEGER : 0 };
+  acc.batches = [...placed, ...splitHedgeLots(limit - used, first, strategyLeft)];
+  return { used, left: Math.max(0, limit - used), activations, strategyLeft };
 }
 
 /** Margin `lots` new sell lots need, pairing as many as possible with spare hedge lots. */
@@ -1304,10 +1316,10 @@ async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Executi
   };
   if (!retrying) acc.placed.push(batch);
   batch.attempts++;
-  const why = `${lots} lots entering at ${forEntry} need ${rupees(needed)}, ${Math.round(BUFFER * 100)}% of free margin is ${rupees(usable)}; ${used + batch.lots}/${acc.limit} hedge lots, ${activations + 1} live hedge strategies`;
+  const why = `${lots} lots entering at ${forEntry} need ${rupees(needed)}, ${Math.round(BUFFER * 100)}% of free margin is ${rupees(usable)}; ${used + batch.lots}/${acc.limit} hedge lots, ${activations + 1}/${MAX_HEDGE_BATCHES} strategies, hedge credits ${hedgesTodayCount(executions, store) + (retrying ? 0 : 1)}/${hedgeReserveSetting()}`;
 
   if (mode === "dry-run") {
-    log(acc, `DRY RUN: would activate ${batch.strategy} × ${batch.lots} lots now (batch ${index + 1}) - ${why}`);
+    log(acc, `DRY RUN: would activate ${batch.strategy} × ${batch.lots} lots now (batch ${index + 1}/${MAX_HEDGE_BATCHES}) - ${why}`);
     acc.hedgeArmed = null;
     return;
   }
@@ -1344,7 +1356,7 @@ async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Executi
     batch.openSellLotsAtPlace = openSellLots(slots);
     await activateWithLots(strategy, b._id, batch.lots);
     acc.hedgeArmed = null;
-    log(acc, `activated ${strategyName} × ${batch.lots} lots (batch ${index + 1}) - ${why}`, "warn");
+    log(acc, `activated ${strategyName} × ${batch.lots} lots (batch ${index + 1}/${MAX_HEDGE_BATCHES}) - ${why}`, "warn");
   } catch (err) {
     batch.ok = false;
     batch.error = err instanceof Error ? err.message : String(err);
@@ -1593,15 +1605,18 @@ export async function placeReactiveHedgeForBroker(
       detail: !gate.ok
         ? gate.detail
         : strategyLeft <= 0
-          ? `no hedge lots left (${activations} strategies)`
+          ? `hedge strategy cap reached (${activations}/${MAX_HEDGE_BATCHES})`
           : `hedge lot limit reached (${used}/${acc.limit ?? used})`,
     };
   }
 
   const index = activeBatches(acc, "live").length;
+  if (index >= MAX_HEDGE_BATCHES) {
+    return { placed: false, detail: `hedge strategy cap reached (${index}/${MAX_HEDGE_BATCHES})` };
+  }
   const batchLots = Math.min(acc.batches[index] ?? left, left);
   if (batchLots <= 0) {
-    return { placed: false, detail: `no hedge lots left under the account limit` };
+    return { placed: false, detail: `no batch size left under ${MAX_HEDGE_BATCHES}-strategy cap` };
   }
   const expiry = tradesExpiryToday(b._id, today);
   const dte = expiry === false ? 1 : 0;
@@ -1636,19 +1651,19 @@ export async function placeReactiveHedgeForBroker(
     setCapacityPlan(acc, {
       entry: opts.entry,
       forecastLots: opts.lotsNeeded,
-      hedgeExhausted: used + batch.lots >= (acc.limit ?? used + batch.lots),
+      hedgeExhausted: used + batch.lots >= (acc.limit ?? used + batch.lots) || activations + 1 >= MAX_HEDGE_BATCHES,
       earlyClose: "not-needed",
       fits: false,
     });
     log(
       acc,
-      `reactive hedge: activated ${strategyName} × ${batch.lots} after margin reject on ${opts.strategyName} (${used + batch.lots}/${acc.limit} lots, ${activations + 1} live hedge strategies)`,
+      `reactive hedge: activated ${strategyName} × ${batch.lots} after margin reject on ${opts.strategyName} (${used + batch.lots}/${acc.limit} lots, ${activations + 1}/${MAX_HEDGE_BATCHES} strategies)`,
       "warn",
     );
     appendCapacityLog(acc, {
       entry: opts.entry,
       step: "hedge",
-      detail: `reactive batch ${index + 1}: ${strategyName} × ${batch.lots} (after reject)`,
+      detail: `reactive batch ${index + 1}/${MAX_HEDGE_BATCHES}: ${strategyName} × ${batch.lots} (after reject)`,
       freeBefore: f,
       lots: batch.lots,
       strategies: [opts.strategyName],
