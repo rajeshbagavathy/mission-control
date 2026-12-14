@@ -18,7 +18,7 @@ Mission Control runs on one small EC2 instance in Mumbai. The public site is [ht
 
 The instance has no public SSH. Administration is Systems Manager Session Manager or Run Command. The security group allows inbound 80 and 443 only. The instance role can read Parameter Store under `/mission-control/*` in Mumbai and can use Systems Manager. IMDSv2 is required.
 
-DNS for `optionedge.site` is a Route 53 zone on the older AWS login, not in this project. The apex A record points at the Elastic IP above. `www` is a CNAME to the apex. Nothing in Hostinger's DNS panel has to change while those name servers stay on Route 53.
+DNS for `optionedge.site` is managed in Hostinger (hPanel → Domains → optionedge.site → DNS / Nameservers) using Hostinger's own nameservers (`ns1.dns-parking.com`, `ns2.dns-parking.com`). The old Route 53 zone was deleted with the previous AWS login. Records: `A @` → the Elastic IP above (TTL 300) and `CNAME www` → `optionedge.site` (TTL 300). If the Elastic IP ever changes, update the `A @` record there.
 
 ## Weekday hours
 

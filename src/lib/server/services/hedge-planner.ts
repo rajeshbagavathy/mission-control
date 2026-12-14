@@ -38,6 +38,7 @@ const LEAD_MS = 10 * 60_000; // room for several batches (each waits for its fil
 const BEFORE_WINDOW_MS = 90_000; // free margin is read this close to a measured entry
 const SETTLE_MS = 30_000; // after the measured entry's last leg is placed
 const MEASURE_TIMEOUT_MS = 4 * 60_000;
+const MIN_UNWIND_AGE_MS = 10 * 60_000; // a hedge is never squared off sooner than this after placing
 const HEDGE_FILL_TIMEOUT_MS = 3 * 60_000;
 const LAST_HEDGE_MINUTES = 15 * 60 + 10;
 const SUGGEST_CLOSE_BEFORE_MS = 3 * 60_000; // still short this close to the entry, with hedges left: suggest closes too
@@ -437,6 +438,12 @@ export interface HedgeAccount {
   earlyCloseLog?: EarlyCloseDecision[]; // every early-close decision today, oldest first
   /** "HH:mm" entry seen short on the last pass; place hedge only on the next short pass (flicker/SL race). */
   hedgeArmed?: string | null;
+  /** Signature of hedges seen safe to unwind on the last pass; unwinds only when the next pass agrees. */
+  unwindArmed?: string | null;
+  /** Last "keeping hedge" reason logged, so the 20s tick doesn't repeat it. */
+  unwindHold?: string | null;
+  /** Set once an entry was rejected for margin today: hedges stay on for the rest of the day. */
+  noUnwind?: string | null;
   /** Proactive ladder for the current/last short entry. */
   capacityPlan?: CapacityPlan | null;
   /** Structured journal of forecast → hedge → early-close → outcome (Hedges UI). */
@@ -558,7 +565,11 @@ function activeBatches(acc: HedgeAccount, mode: HedgeMode): HedgeBatch[] {
 
 /** Hedge lots not yet paired with an open sell lot. */
 function spareCover(acc: HedgeAccount, mode: HedgeMode, slots: Slot[]): number {
-  const hedgeLots = activeBatches(acc, mode).reduce((s, p) => s + p.lots, 0);
+  // A hedge we squared off no longer covers anything; counting it made the planner think an entry "fit"
+  // right after an unwind and skip the re-hedge.
+  const hedgeLots = activeBatches(acc, mode)
+    .filter((p) => !p.unwoundAt)
+    .reduce((s, p) => s + p.lots, 0);
   const openSells = slots.filter((s) => s.open).reduce((s, x) => s + x.lots, 0);
   return Math.max(0, hedgeLots - openSells);
 }
@@ -1002,14 +1013,61 @@ async function unwindHedgesIfSolvent(
   nakedNeeded: number,
   usable: number,
   freeNow: number,
+  now: number,
+  unhedged: number,
 ): Promise<void> {
-  if (nakedNeeded > usable) return;
+  const disarm = () => {
+    acc.unwindArmed = null;
+  };
+  if (nakedNeeded > usable || acc.noUnwind) return disarm();
   const sellsNow = openSellLots(slots);
-  const open = openPlacedHedges(acc, executions).filter((p) => {
+  const allOpen = openPlacedHedges(acc, executions);
+  const open = allOpen.filter((p) => {
     const atPlace = p.openSellLotsAtPlace;
+    if (now - Date.parse(p.at) < MIN_UNWIND_AGE_MS) return false; // just placed: not an orphan yet
     return atPlace === undefined || sellsNow < atPlace;
   });
-  if (!open.length) return;
+  if (!open.length) return disarm();
+
+  // Keep the hedge if ANY pending entry today would no longer fit once it is gone. Without the hedge the
+  // open sells that it covered need their full margin again, and every pending entry that overlaps
+  // (entered by T, still holding at T) needs unhedged margin as well.
+  const hedged = hedgedPerLot(acc, false);
+  if (hedged === null) return disarm(); // can't price the lost cover, so don't gamble
+  const unwindLots = open.reduce((s, p) => s + p.lots, 0);
+  const openHedgeLots = allOpen.reduce((s, p) => s + p.lots, 0);
+  const remainingCover = openHedgeLots - unwindLots;
+  const lostPerLot = Math.max(0, unhedged - hedged);
+  const pending = slots.filter((s) => s.state === "pending" && s.entryMs > now);
+  let worst: { at: number; need: number; lots: number } | null = null;
+  for (const T of new Set(pending.map((s) => s.entryMs))) {
+    const newLots = pending.filter((s) => s.entryMs <= T && s.exitMs > T).reduce((s, x) => s + x.lots, 0);
+    const holding = slots.filter((s) => s.open && s.exitMs > T).reduce((s, x) => s + x.lots, 0);
+    const lostCover = Math.max(0, Math.min(holding, openHedgeLots) - Math.min(holding, remainingCover));
+    const need = newLots * unhedged + lostCover * lostPerLot;
+    if (!worst || need > worst.need) worst = { at: T, need, lots: newLots };
+  }
+  if (worst && worst.need > usable) {
+    disarm();
+    const hold = `${hhmm(worst.at)}:${Math.round(worst.need)}`;
+    if (acc.unwindHold !== hold) {
+      acc.unwindHold = hold;
+      log(
+        acc,
+        `keeping hedge: ${hhmm(worst.at)} entry (${worst.lots} lots with overlapping pending) would need ${rupees(worst.need)} without it vs ${rupees(usable)} usable`,
+      );
+    }
+    return;
+  }
+  acc.unwindHold = null;
+
+  // Two passes (20s apart) must agree before squaring off; free margin readings flicker.
+  const sig = open.map((p) => p.executionId).join(",");
+  if (acc.unwindArmed !== sig) {
+    acc.unwindArmed = sig;
+    return;
+  }
+  acc.unwindArmed = null;
   const ids = open.map((p) => p.executionId!).filter(Boolean);
   const what = open.map((p) => `${p.strategy} × ${p.lots}`).join("; ");
   try {
@@ -1147,7 +1205,7 @@ async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Executi
     // Naked fit + fewer open sells than at hedge place → SL/exit freed the book; drop orphan hedges.
     if (mode === "live") {
       const nakedNeeded = marginNeeded(lots, 0, unhedged, null);
-      await unwindHedgesIfSolvent(acc, slots, executions, forEntry, nakedNeeded, f * BUFFER, f);
+      await unwindHedgesIfSolvent(acc, slots, executions, forEntry, nakedNeeded, f * BUFFER, f, now, unhedged);
     }
     // Stop when the entry fits — do not burn more AlgoTest hedge credits as "spare cover".
     return;
@@ -1443,6 +1501,11 @@ export async function placeReactiveHedgeForBroker(
     return { placed: false, detail: `hedges stopped (${acc.stopped})` };
   }
   clearStaleNoBenefitStop(acc);
+  // An entry was rejected for margin: keep every hedge we hold for the rest of the day.
+  if (!acc.noUnwind) {
+    acc.noUnwind = `margin reject on ${opts.strategyName} at ${opts.entry}`;
+    kvSet(storeKey(date), store);
+  }
   if (acc.placed.some((p) => p.mode === "live" && p.ok === null)) {
     return { placed: false, detail: "prior hedge batch still filling" };
   }
