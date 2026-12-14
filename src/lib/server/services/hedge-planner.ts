@@ -1468,6 +1468,74 @@ export async function runHedgePlanner(): Promise<void> {
 }
 
 /**
+ * Operator override: place ONE extra hedge batch on a broker even though its 3-strategy / credit caps are
+ * used up (e.g. earlier unwinds spent the slots and left no live cover). Still bounded by the day's hedge-lot
+ * limit counted against LIVE hedges only, and needs free margin to pay for the buys.
+ */
+export async function placeExtraHedge(brokerId: string, lots: number, entry: string): Promise<{ placed: boolean; detail: string; lots?: number }> {
+  if (getSettings().hedgeMode !== "live") return { placed: false, detail: "hedge mode is not live" };
+  const date = istDate();
+  const [h, mi] = hhmm(Date.now()).split(":").map(Number);
+  if (h * 60 + mi >= LAST_HEDGE_MINUTES) return { placed: false, detail: "past last hedge time" };
+  const [brokers, executions] = await Promise.all([getBrokers(), getLiveExecutions()]);
+  const b = brokers.find((x) => x._id === brokerId);
+  if (!b?.configured) return { placed: false, detail: "broker not configured" };
+  const today = executions.filter((e) => e.creation_ts.slice(0, 10) === date);
+  const store = loadHedgeStore(date);
+  const acc = store.accounts[b._id];
+  if (!acc) return { placed: false, detail: "no hedge plan for this account today" };
+  if (acc.placed.some((p) => p.mode === "live" && p.ok === null)) return { placed: false, detail: "prior hedge batch still filling" };
+
+  const limit = hedgeLimitFor(b, today);
+  const liveLots = acc.placed.filter((p) => p.mode === "live" && p.ok !== false && !p.unwoundAt).reduce((s, p) => s + p.lots, 0);
+  const room = Math.max(0, limit - liveLots);
+  const batchLots = Math.min(Math.floor(lots), room);
+  if (batchLots <= 0) return { placed: false, detail: `no room: ${liveLots}/${limit} live hedge lots` };
+
+  const expiry = tradesExpiryToday(b._id, today);
+  const strategyName = hedgeStrategyName("NIFTY", expiry === false ? 1 : 0);
+  const { funds } = await accountFunds(b);
+  const f = funds?.available ?? null;
+  if (f === null || f <= 0) return { placed: false, detail: "no free margin to pay for hedge" };
+
+  const batch: HedgeBatch = {
+    index: activeBatches(acc, "live").length,
+    lots: batchLots,
+    strategy: strategyName,
+    strategyId: null,
+    forEntry: entry,
+    forStrategies: ["manual extra hedge"],
+    needed: 0,
+    freeBefore: f,
+    mode: "live",
+    at: new Date().toISOString(),
+    attempts: 1,
+    ok: null,
+    error: null,
+    executionId: null,
+    freeAfter: null,
+    freed: null,
+    openSellLotsAtPlace: openSellLots(await slotsFor(b._id, today, store.lots)),
+  };
+  try {
+    const strategy = await hedgeStrategy(strategyName);
+    batch.strategyId = strategy._id;
+    await activateWithLots(strategy, b._id, batch.lots);
+    acc.placed.push(batch);
+    acc.noUnwind = acc.noUnwind ?? `manual extra hedge at ${entry}`;
+    log(acc, `MANUAL extra hedge: activated ${strategyName} × ${batch.lots} lots for the ${entry} entry (live hedge lots ${liveLots} → ${liveLots + batch.lots}/${limit}; caps overridden by operator)`, "warn");
+    appendCapacityLog(acc, { entry, step: "hedge", detail: `manual extra batch: ${strategyName} × ${batch.lots}`, freeBefore: f, lots: batch.lots, strategies: ["manual extra hedge"] });
+    kvSet(storeKey(date), store);
+    return { placed: true, detail: `activated ${strategyName} × ${batch.lots}`, lots: batch.lots };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    log(acc, `MANUAL extra hedge failed: ${detail}`, "warn");
+    kvSet(storeKey(date), store);
+    return { placed: false, detail };
+  }
+}
+
+/**
  * After a margin reject with hedge capacity left: place the next hedge batch immediately
  * (AlgoTest hedge strategies start 09:17 so they enter on activate). Used by margin-retry
  * so we don't wait for a future slot the planner's lead window already left.
