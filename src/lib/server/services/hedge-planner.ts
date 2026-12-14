@@ -560,7 +560,8 @@ const rupees = (n: number) => `₹${Math.round(n).toLocaleString("en-IN")}`;
 
 /** Batches that count for the current mode (dry-run batches are ignored once live, and vice versa). */
 function activeBatches(acc: HedgeAccount, mode: HedgeMode): HedgeBatch[] {
-  return acc.placed.filter((p) => p.mode === mode && p.ok !== false);
+  // A batch we squared off no longer holds a strategy slot or hedge lots, so it can be re-placed.
+  return acc.placed.filter((p) => p.mode === mode && p.ok !== false && !p.unwoundAt);
 }
 
 /** Hedge lots not yet paired with an open sell lot. */
@@ -575,7 +576,8 @@ function spareCover(acc: HedgeAccount, mode: HedgeMode, slots: Slot[]): number {
 }
 
 function liveHedgeExecutions(acc: HedgeAccount, executions: Execution[]): Execution[] {
-  return executions.filter((e) => e.broker === acc.brokerId && HEDGE_NAME.test(e.name) && slotState(e) !== "failed");
+  const unwound = new Set(acc.placed.filter((p) => p.unwoundAt && p.executionId).map((p) => p.executionId));
+  return executions.filter((e) => e.broker === acc.brokerId && HEDGE_NAME.test(e.name) && slotState(e) !== "failed" && !unwound.has(e._id));
 }
 
 /**
