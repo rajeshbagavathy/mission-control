@@ -95,7 +95,7 @@ export function HedgesView() {
     <>
       <PageHeader
         title="Hedges"
-        description={`Far-OTM CE+PE buys activated up to ${data?.leadMinutes ?? 10} minutes before an entry that won't fit in free margin; when hedges can't cover it, open strategies worth closing early are picked and, with auto close on, squared off 2 minutes before the entry.`}
+        description={`Far-OTM CE+PE buys activated up to ${data?.leadMinutes ?? 10} minutes before an entry that won't fit in free margin; when hedges can't cover it, open strategies that exit within 15 minutes, or that have captured 60% of premium on a non-expiry day (80% on expiry), are picked and, with auto close on, squared off 2 minutes before the entry.`}
       >
         <label className="flex items-center gap-2 text-sm text-muted-foreground">
           Auto close
@@ -258,7 +258,7 @@ function EarlyCloseBox({ plan, auto }: { plan: EarlyClosePlan; auto: boolean }) 
               {shortName(c.name)} × {c.lots}
             </span>
             <span className="shrink-0 text-xs tabular-nums">
-              {c.reason === "near-exit" ? `exits ${c.exit} anyway` : `${Math.round((c.captured ?? 0) * 100)}% captured · ${inrCompact(c.remaining)} left`} · frees{" "}
+              {c.why ?? (c.reason === "near-exit" ? `exits ${c.exit} anyway` : `${Math.round((c.captured ?? 0) * 100)}% captured`)} · {inrCompact(c.remaining)} left · frees{" "}
               {inrCompact(c.frees)}
             </span>
           </div>
@@ -292,7 +292,7 @@ function EarlyCloseDecisions({ accounts, autoClose }: { accounts: HedgeAccountVi
     const strategies = previewPicked.map((c) => ({
       name: c.name,
       lots: c.lots,
-      reason: c.reason === "near-exit" ? `exits at ${c.exit} anyway` : `${Math.round((c.captured ?? 0) * 100)}% captured`,
+      reason: c.why ?? (c.reason === "near-exit" ? `exits at ${c.exit} anyway` : `${Math.round((c.captured ?? 0) * 100)}% captured`),
     }));
     return [
       ...logged.filter((d) => d.entry !== p.entry),
@@ -306,7 +306,7 @@ function EarlyCloseDecisions({ accounts, autoClose }: { accounts: HedgeAccountVi
       <CardHeader>
         <CardTitle>Early close decisions</CardTitle>
         <CardDescription>
-          Every account, today, newest first. Suggestions are logged up to 10 minutes before a short entry;{" "}
+          Every account, today, newest first. Each row says why a strategy qualified: near exit, or premium captured against the day's 60% non-expiry / 80% expiry bar. Suggestions are logged up to 10 minutes before a short entry;{" "}
           {autoClose ? "the close itself happens 2 minutes before it, re-planned at the prices then." : "auto close is off, so nothing is squared off."}
         </CardDescription>
       </CardHeader>
@@ -498,6 +498,7 @@ function CapacityJournal({
         <p className="text-xs text-muted-foreground">
           Entry {plan.entry}: {plan.forecastLots} lots · need {inrCompact(plan.needed)} · usable {inrCompact(plan.usable)} ·{" "}
           {plan.fits ? "fits" : "short"} · hedges {plan.hedgeExhausted ? "exhausted" : "open"} · early-close {plan.earlyClose}
+          {plan.earlyCloseWhy ? ` · ${plan.earlyCloseWhy}` : ""}
         </p>
       )}
       {rows.length > 0 && (
