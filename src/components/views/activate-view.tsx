@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils";
 interface ActivationResponse {
   preview: ActivationPreview | null;
   runs: ActivationRun[];
+  hedgeStrategiesMissing?: string[];
 }
 
 interface AlgoBrokerLoginResult {
@@ -80,6 +81,7 @@ export function ActivateView() {
     keepPreviousData: true,
   });
   const preview = data?.preview ?? null;
+  const hedgeMissing = data?.hedgeStrategiesMissing ?? [];
   const session: Session = sessionChoice ?? (preview && preview.now >= SESSION_SPLIT ? "afternoon" : "morning");
   const rows = preview?.strategies.filter((s) => inSession(s.entry, session)) ?? [];
   const sessionCount = (s: Session) => preview?.strategies.filter((x) => inSession(x.entry, s)).length ?? 0;
@@ -369,12 +371,17 @@ export function ActivateView() {
               </Table>
 
               <div className="flex flex-wrap items-center gap-3">
-                <Button onClick={() => setConfirming(true)} disabled={!preview.windowOpen || !readyCount || activating}>
+                <Button onClick={() => setConfirming(true)} disabled={!preview.windowOpen || !readyCount || activating || hedgeMissing.length > 0}>
                   <Rocket />
                   {activating
                     ? "Activating…"
                     : `Activate ${session === "all" ? "all" : session} on ${chosen.length} account${chosen.length === 1 ? "" : "s"}`}
                 </Button>
+                {hedgeMissing.length > 0 && (
+                  <p className="w-full text-sm text-rose-400">
+                    Strategies will not be activated until these hedge strategies are saved in AlgoTest: {hedgeMissing.join(", ")}
+                  </p>
+                )}
                 <span className="text-sm text-muted-foreground">
                   {chosen.length
                     ? `${readyCount} strategy activation${readyCount === 1 ? "" : "s"} = ${readyCount} AlgoTest credit${readyCount === 1 ? "" : "s"} (hedge batches use more)`

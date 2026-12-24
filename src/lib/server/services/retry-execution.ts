@@ -85,6 +85,8 @@ export async function activateWithLots(strategy: ExecutableStrategy, brokerId: s
 
 /** Re-activates a margin-rejected strategy on its own broker with `lots`. */
 export async function executeRetry(info: ExecutionInfo, lots: number): Promise<{ previousMultiplier: number }> {
+  const { assertHedgeStrategiesReady } = await import("@/lib/server/services/hedge-planner");
+  await assertHedgeStrategiesReady();
   const strategy = await findExecutableStrategy(strategyKey(info.name), info.strategy_id);
   return activateWithLots(strategy, info.broker, lots);
 }

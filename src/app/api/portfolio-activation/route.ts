@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { handle } from "@/lib/server/http";
 import { followActivation } from "@/lib/server/services/auto-activation";
+import { hedgeStrategiesNotReady, hedgeStrategyChecks } from "@/lib/server/services/hedge-planner";
 import {
   activatePortfolio,
   activationRuns,
@@ -35,10 +36,19 @@ function ratiosOf(params: URLSearchParams): Record<string, number> {
 export function GET(req: NextRequest) {
   const params = req.nextUrl.searchParams;
   const input = params.get("portfolio");
-  return handle(async () => ({
-    preview: input ? await previewActivation(portfolioIdOf(input), ratiosOf(params)) : null,
-    runs: activationRuns(),
-  }));
+  return handle(async () => {
+    let hedgeStrategiesMissing: string[] = [];
+    try {
+      hedgeStrategiesMissing = hedgeStrategiesNotReady(await hedgeStrategyChecks());
+    } catch (err) {
+      hedgeStrategiesMissing = [err instanceof Error ? err.message : String(err)];
+    }
+    return {
+      preview: input ? await previewActivation(portfolioIdOf(input), ratiosOf(params)) : null,
+      runs: activationRuns(),
+      hedgeStrategiesMissing,
+    };
+  });
 }
 
 export async function POST(req: Request) {

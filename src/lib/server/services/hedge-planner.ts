@@ -147,6 +147,7 @@ export interface CapacityPlan {
   usable: number;
   hedgeExhausted: boolean;
   earlyClose: CapacityEarlyCloseStatus;
+  earlyCloseWhy?: string | null; // why the picked strategies were closed, including the day's capture bar
   fits: boolean;
   updatedAt: string;
 }
@@ -479,9 +480,24 @@ function setCapacityPlan(acc: HedgeAccount, patch: Partial<CapacityPlan> & Pick<
     usable: patch.usable ?? prev?.usable ?? 0,
     hedgeExhausted: patch.hedgeExhausted ?? prev?.hedgeExhausted ?? false,
     earlyClose: patch.earlyClose ?? prev?.earlyClose ?? "pending",
+    earlyCloseWhy: patch.earlyCloseWhy !== undefined ? patch.earlyCloseWhy : (prev?.earlyCloseWhy ?? null),
     fits: patch.fits ?? prev?.fits ?? false,
     updatedAt: new Date().toISOString(),
   };
+}
+
+function earlyClosePlan(
+  brokerId: string,
+  slots: Slot[],
+  executions: Execution[],
+  entryMs: number,
+  needed: number,
+  usable: number,
+  oneLot: number,
+): EarlyClosePlan {
+  const expiryDay = tradesExpiryToday(brokerId, executions);
+  const open = slots.filter((s) => s.open).map((s) => ({ id: s.id, name: s.name, lots: s.lots, exitMs: s.exitMs }));
+  return planEarlyClose(entryMs, needed, usable, oneLot, closeCandidates(open, executions, entryMs, oneLot, expiryDay), expiryDay);
 }
 
 export interface Slot {
@@ -1365,8 +1381,7 @@ async function planAccount(b: AlgoBroker, store: HedgeStore, executions: Executi
   }
 }
 
-const closeReason = (c: CloseCandidate) =>
-  c.reason === "near-exit" ? `exits at ${c.exit} anyway` : `${Math.round((c.captured ?? 0) * 100)}% of premium captured, ${rupees(c.remaining)} left`;
+const closeReason = (c: CloseCandidate) => `${c.why}, ${rupees(c.remaining)} premium left`;
 
 function recordDecision(acc: HedgeAccount, plan: EarlyClosePlan, action: EarlyCloseDecision["action"], error: string | null = null) {
   const strategies = plan.candidates
@@ -1379,25 +1394,27 @@ function recordDecision(acc: HedgeAccount, plan: EarlyClosePlan, action: EarlyCl
 /**
  * Logs which open strategies closing early would make room for an entry.
  * Locked once a suggestion with picks (or a close) exists for that entry; a prior
- * "no-candidates" is re-checked each pass so strategies that later hit 80% capture still show up.
+ * "no-candidates" is re-checked each pass so strategies that later hit the day's capture bar still show up.
  */
 function suggestEarlyClose(acc: HedgeAccount, slots: Slot[], executions: Execution[], entryMs: number, needed: number, usable: number, oneLot: number) {
   const entry = hhmm(entryMs);
   const prev = acc.earlyClose?.entry === entry ? acc.earlyClose : null;
   if (prev?.closedAt || (prev && prev.picked.length > 0)) return;
-  const open = slots.filter((s) => s.open).map((s) => ({ id: s.id, name: s.name, lots: s.lots, exitMs: s.exitMs }));
-  const plan = planEarlyClose(entryMs, needed, usable, oneLot, closeCandidates(open, executions, entryMs, oneLot));
+  const plan = earlyClosePlan(acc.brokerId, slots, executions, entryMs, needed, usable, oneLot);
   const picked = plan.candidates.filter((c) => plan.picked.includes(c.executionId));
   // Same empty result already logged for this entry — don't spam the decision log.
   if (prev && !prev.picked.length && !picked.length) return;
   acc.earlyClose = plan;
   recordDecision(acc, plan, picked.length ? "suggested" : "no-candidates");
+  const why = picked.length
+    ? picked.map((c) => `${c.name} ×${c.lots} (${closeReason(c)})`).join("; ")
+    : plan.note;
   if (!picked.length) {
-    setCapacityPlan(acc, { entry, earlyClose: "skipped-no-candidates", hedgeExhausted: true, fits: false });
+    setCapacityPlan(acc, { entry, earlyClose: "skipped-no-candidates", earlyCloseWhy: why, hedgeExhausted: true, fits: false });
   } else if (!getSettings().autoEarlyClose) {
-    setCapacityPlan(acc, { entry, earlyClose: "skipped-disabled", hedgeExhausted: true, fits: false });
+    setCapacityPlan(acc, { entry, earlyClose: "skipped-disabled", earlyCloseWhy: why, hedgeExhausted: true, fits: false });
   } else {
-    setCapacityPlan(acc, { entry, earlyClose: "pending", hedgeExhausted: true, fits: false });
+    setCapacityPlan(acc, { entry, earlyClose: "pending", earlyCloseWhy: why, hedgeExhausted: true, fits: false });
   }
   log(
     acc,
@@ -1415,9 +1432,8 @@ function suggestEarlyClose(acc: HedgeAccount, slots: Slot[], executions: Executi
 async function closeEarly(acc: HedgeAccount, slots: Slot[], executions: Execution[], entryMs: number, needed: number, usable: number, oneLot: number) {
   const entry = hhmm(entryMs);
   if (acc.earlyClose?.entry === entry && acc.earlyClose.closedAt) return;
-  const open = slots.filter((s) => s.open).map((s) => ({ id: s.id, name: s.name, lots: s.lots, exitMs: s.exitMs }));
   const plan: EarlyClosePlan = {
-    ...planEarlyClose(entryMs, needed, usable, oneLot, closeCandidates(open, executions, entryMs, oneLot)),
+    ...earlyClosePlan(acc.brokerId, slots, executions, entryMs, needed, usable, oneLot),
     closedAt: new Date().toISOString(),
     closed: [],
     closeError: null,
@@ -1426,7 +1442,7 @@ async function closeEarly(acc: HedgeAccount, slots: Slot[], executions: Executio
   const picked = plan.candidates.filter((c) => plan.picked.includes(c.executionId));
   if (!picked.length) {
     recordDecision(acc, plan, "nothing-closed");
-    setCapacityPlan(acc, { entry, earlyClose: "skipped-no-candidates", hedgeExhausted: true, fits: false });
+    setCapacityPlan(acc, { entry, earlyClose: "skipped-no-candidates", earlyCloseWhy: plan.note, hedgeExhausted: true, fits: false });
     log(acc, `early close for the ${entry} entry: nothing closed (${rupees(plan.shortfall)} short) - ${plan.note}`);
     return;
   }
@@ -1436,11 +1452,11 @@ async function closeEarly(acc: HedgeAccount, slots: Slot[], executions: Executio
     await squareOffExecutions(acc.brokerId, picked.map((c) => c.executionId));
     plan.closed = picked.map((c) => c.executionId);
     recordDecision(acc, plan, "closed");
-    setCapacityPlan(acc, { entry, earlyClose: "done", hedgeExhausted: true, fits: false });
+    setCapacityPlan(acc, { entry, earlyClose: "done", earlyCloseWhy: what, hedgeExhausted: true, fits: false });
     appendCapacityLog(acc, {
       entry,
       step: "early-close",
-      detail: `closed: ${what}`,
+      detail: `closed to free margin for the ${entry} entry: ${what}`,
       needed,
       usable,
       freeBefore,
@@ -1453,7 +1469,7 @@ async function closeEarly(acc: HedgeAccount, slots: Slot[], executions: Executio
     plan.closeError = err instanceof Error ? err.message : String(err);
     recordDecision(acc, plan, "failed", plan.closeError);
     // Still mark done so lot-cut is not blocked forever on a failed square-off.
-    setCapacityPlan(acc, { entry, earlyClose: "done", hedgeExhausted: true, fits: false });
+    setCapacityPlan(acc, { entry, earlyClose: "done", earlyCloseWhy: `${what} — close failed: ${plan.closeError}`, hedgeExhausted: true, fits: false });
     log(acc, `early close for the ${entry} entry FAILED: ${what} - ${plan.closeError}`, "warn");
   }
 }
@@ -1768,9 +1784,8 @@ export async function hedgeOverview(): Promise<{ mode: HedgeMode; date: string; 
             forecast.push({ entry, strategies: group.map((s) => s.name), lots, needed, freeAfter: free, fits });
             if (!fits && !earlyClosePreview) {
               const oneLot = hedgedPerLot(acc, true) ?? unhedged;
-              const open = slots.filter((s) => s.open).map((s) => ({ id: s.id, name: s.name, lots: s.lots, exitMs: s.exitMs }));
               const usable = (free + needed) * BUFFER;
-              earlyClosePreview = planEarlyClose(entryMs, needed, usable, oneLot, closeCandidates(open, today, entryMs, oneLot));
+              earlyClosePreview = earlyClosePlan(b._id, slots, today, entryMs, needed, usable, oneLot);
             }
           }
         }
@@ -1789,6 +1804,19 @@ export async function hedgeOverview(): Promise<{ mode: HedgeMode; date: string; 
       }),
   );
   return { mode, date, buffer: BUFFER, leadMinutes: LEAD_MS / 60_000, accounts };
+}
+
+/** Names of hedge strategies that are missing, or found but without a saved Edit Execution config. */
+export function hedgeStrategiesNotReady(checks: HedgeStrategyCheck[]): string[] {
+  return checks.filter((s) => !s.found || s.configSaved !== true).map((s) => (!s.found ? `${s.name} (not found)` : `${s.name} (execution config not saved)`));
+}
+
+/** Refuse to activate trading strategies unless every hedge strategy is saved and ready in AlgoTest. */
+export async function assertHedgeStrategiesReady(): Promise<void> {
+  const missing = hedgeStrategiesNotReady(await hedgeStrategyChecks());
+  if (missing.length) {
+    throw new Error(`Hedge strategies are not ready in AlgoTest, so strategies were not activated: ${missing.join("; ")}`);
+  }
 }
 
 /** Whether the four hedge strategies exist and have an execution config saved (needed to activate). */
