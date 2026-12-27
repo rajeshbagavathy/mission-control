@@ -14,6 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { IndexPayoffStack } from "@/components/views/index-payoff-stack";
 import { PayoffChart } from "@/components/views/payoff-chart";
 import { MarketMapChart, type OiMode } from "@/components/views/market-map";
 import { fetcher } from "@/lib/fetcher";
@@ -40,7 +41,6 @@ const toHhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${
 
 export function PayoffView() {
   const { data: status } = useSWR<StatusResponse>("/api/status", fetcher, { refreshInterval: 30_000 });
-  const [ticker, setTicker] = useState<string | null>(null);
   const [brokers, setBrokers] = useState<string[]>([]);
   const [modeChoice, setModeChoice] = useState<"live" | "replay" | null>(null);
   const [range, setRange] = useState(2);
@@ -57,51 +57,31 @@ export function PayoffView() {
   // Outside market hours nothing is open, so default to replaying today's session.
   const mode = modeChoice ?? (status && !status.marketOpen ? "replay" : "live");
 
-  const params = new URLSearchParams({ range: String(range) });
-  if (ticker) params.set("ticker", ticker);
-  if (brokers.length) params.set("brokers", brokers.join(","));
-  if (mode === "replay") params.set("at", at);
-  const { data, error, isLoading, isValidating, mutate } = useSWR<PayoffResponse>(
-    status ? `/api/payoff?${params}` : null,
-    fetcher,
-    {
-      refreshInterval: mode === "live" ? 5_000 : 0,
-      keepPreviousData: true,
-      onSuccess: (d) => {
-        if (d.sessionRange && (d.sessionRange.first !== session?.first || d.sessionRange.last !== session?.last)) setSession(d.sessionRange);
-        // After full SL/exit, default scrubber lands past the book — jump to peak open legs once.
-        if (!atTouched && d.suggestedAt && mode === "replay" && !(d.legs?.length) && d.suggestedAt !== rawAt) {
-          setAt(d.suggestedAt);
-          setDraftAt(d.suggestedAt);
-        }
-      },
+  const catalogParams = new URLSearchParams({ range: String(range) });
+  if (brokers.length) catalogParams.set("brokers", brokers.join(","));
+  if (mode === "replay") catalogParams.set("at", at);
+  const catalog = useSWR<PayoffResponse>(status ? `/api/payoff?${catalogParams}` : null, fetcher, {
+    refreshInterval: mode === "live" ? 5_000 : 0,
+    keepPreviousData: true,
+    onSuccess: (d) => {
+      if (d.sessionRange && (d.sessionRange.first !== session?.first || d.sessionRange.last !== session?.last)) setSession(d.sessionRange);
+      if (!atTouched && d.suggestedAt && mode === "replay" && !(d.legs?.length) && d.suggestedAt !== rawAt) {
+        setAt(d.suggestedAt);
+        setDraftAt(d.suggestedAt);
+      }
     },
-  );
+  });
 
-  const colorOf = useMemo(
-    () => new Map((data?.brokers ?? []).map((b, i) => [b.id, BROKER_COLORS[i % BROKER_COLORS.length]])),
-    [data?.brokers],
-  );
-  const p = data?.payoff;
   const [chartView, setChartView] = useState<"map" | "classic">("map");
   const [levelGroups, setLevelGroups] = useState<LevelGroup[]>(["day", "sl", "oi", "be", "em"]);
   const [oiMode, setOiMode] = useState<OiMode>("oi");
-  const mapParams = new URLSearchParams();
-  if (data?.ticker) mapParams.set("ticker", data.ticker);
-  if (brokers.length) mapParams.set("brokers", brokers.join(","));
-  if (mode === "replay") mapParams.set("at", at);
-  if (p) mapParams.set("expiry", String(p.targetExpiryMs));
-  const map = useSWR<MarketMap>(chartView === "map" && data?.ticker && p ? `/api/payoff/market?${mapParams}` : null, fetcher, {
-    refreshInterval: mode === "live" ? 15_000 : 0,
-    keepPreviousData: true,
-  });
-  const openMtm = (data?.legs ?? []).reduce((s, l) => s + l.mtm, 0);
-  const theta = useMemo(() => thetaView(data), [data]);
+  const groups = (catalog.data?.tickers ?? []).map((t) => ({ ticker: t.ticker, aliases: [] as string[] }));
 
   const draftAtRef = useRef(draftAt);
-  draftAtRef.current = draftAt;
+  useEffect(() => {
+    draftAtRef.current = draftAt;
+  }, [draftAt]);
 
-  // Replay scrubber: each tick advances `speed` session-minutes (1x / 3x / 5x).
   useEffect(() => {
     if (!playing || !session) return;
     const last = toMin(session.last);
@@ -117,10 +97,6 @@ export function PayoffView() {
     return () => window.clearInterval(id);
   }, [playing, speed, session]);
 
-  useEffect(() => {
-    if (mode === "live" && playing) setPlaying(false);
-  }, [mode, playing]);
-
   function togglePlay() {
     if (playing) {
       setPlaying(false);
@@ -129,7 +105,6 @@ export function PayoffView() {
     if (!session) return;
     setModeChoice("replay");
     setAtTouched(true);
-    // Each Play run walks the session from the first trade through to the last.
     setAt(session.first);
     setDraftAt(session.first);
     setPlaying(true);
@@ -140,13 +115,13 @@ export function PayoffView() {
       <PageHeader
         title="Payoff"
         description={
-          data
-            ? `${data.ticker ?? "No positions"} · combined across ${brokers.length ? brokers.length : "all"} broker accounts · prices ${data.priceSource}`
-            : "Combined payoff of open positions"
+          catalog.data
+            ? `${groups.map((g) => g.ticker).join(" · ") || "No positions"} · combined across ${brokers.length ? brokers.length : "all"} broker accounts · prices ${catalog.data.priceSource}`
+            : "Payoff of open positions, one block per index"
         }
       >
-        <Button variant="outline" size="sm" onClick={() => mutate()} disabled={isValidating}>
-          <RefreshCw className={cn(isValidating && "animate-spin")} />
+        <Button variant="outline" size="sm" onClick={() => catalog.mutate()} disabled={catalog.isValidating}>
+          <RefreshCw className={cn(catalog.isValidating && "animate-spin")} />
           Refresh
         </Button>
       </PageHeader>
@@ -172,19 +147,6 @@ export function PayoffView() {
           </ToggleGroupItem>
         </ToggleGroup>
 
-        <Select value={data?.ticker ?? ""} onValueChange={setTicker} disabled={!data?.tickers.length}>
-          <SelectTrigger size="sm" className="w-48">
-            <SelectValue placeholder="Underlying" />
-          </SelectTrigger>
-          <SelectContent>
-            {(data?.tickers ?? []).map((t) => (
-              <SelectItem key={t.ticker} value={t.ticker}>
-                {t.ticker} <span className="text-muted-foreground">· {t.openLegs} open</span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
         <Select value={String(range)} onValueChange={(v) => setRange(Number(v))}>
           <SelectTrigger size="sm" className="w-28">
             <SelectValue />
@@ -198,7 +160,7 @@ export function PayoffView() {
           </SelectContent>
         </Select>
 
-        <BrokerFilter brokers={data?.brokers ?? []} value={brokers} onChange={setBrokers} />
+        <BrokerFilter brokers={catalog.data?.brokers ?? []} value={brokers} onChange={setBrokers} />
       </div>
 
       {(mode === "replay" || playing) && session && (
@@ -252,10 +214,131 @@ export function PayoffView() {
           </CardContent>
         </Card>
       )}
-      <ErrorNote error={error} />
+      <ErrorNote error={catalog.error} />
 
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        {session && (
+          <>
+            <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={togglePlay} disabled={!session} aria-label={playing ? "Pause replay" : "Play day from open"}>
+              {playing ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
+              {playing ? "Pause" : "Play day"}
+            </Button>
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              size="sm"
+              spacing={0}
+              value={String(speed)}
+              onValueChange={(v) => v && setSpeed(Number(v) as PlaySpeed)}
+              aria-label="Replay speed in session minutes per step"
+            >
+              {PLAY_SPEEDS.map((s) => (
+                <ToggleGroupItem key={s} value={String(s)} className="px-2.5" title={`Advance ${s} minute${s > 1 ? "s" : ""} per step`}>
+                  {s}x
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+          </>
+        )}
+        <ToggleGroup type="single" variant="outline" size="sm" spacing={0} value={chartView} onValueChange={(v) => v && setChartView(v as "map" | "classic")}>
+          <ToggleGroupItem value="map" className="px-3">
+            Market map
+          </ToggleGroupItem>
+          <ToggleGroupItem value="classic" className="px-3">
+            Classic
+          </ToggleGroupItem>
+        </ToggleGroup>
+        {chartView === "map" && (
+          <>
+            <ToggleGroup type="multiple" variant="outline" size="sm" spacing={0} value={levelGroups} onValueChange={(v) => setLevelGroups(v as LevelGroup[])}>
+              {LEVEL_GROUPS.map((g) => (
+                <ToggleGroupItem key={g.id} value={g.id} className="px-3">
+                  {g.label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+            <ToggleGroup type="single" variant="outline" size="sm" spacing={0} value={oiMode} onValueChange={(v) => v && setOiMode(v as OiMode)}>
+              <ToggleGroupItem value="oi" className="px-3">
+                OI
+              </ToggleGroupItem>
+              <ToggleGroupItem value="chg" className="px-3">
+                OI change
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </>
+        )}
+      </div>
+
+      {catalog.isLoading && !catalog.data ? (
+        <Skeleton className="h-96 rounded-xl" />
+      ) : (
+        <IndexPayoffStack
+          groups={groups}
+          renderGroup={(group) => (
+            <PayoffIndexPanel
+              ticker={group.ticker}
+              brokers={brokers}
+              mode={mode}
+              range={range}
+              at={at}
+              chartView={chartView}
+              levelGroups={levelGroups}
+              oiMode={oiMode}
+            />
+          )}
+        />
+      )}
+    </>
+  );
+}
+
+function PayoffIndexPanel({
+  ticker,
+  brokers,
+  mode,
+  range,
+  at,
+  chartView,
+  levelGroups,
+  oiMode,
+}: {
+  ticker: string;
+  brokers: string[];
+  mode: "live" | "replay";
+  range: number;
+  at: string;
+  chartView: "map" | "classic";
+  levelGroups: LevelGroup[];
+  oiMode: OiMode;
+}) {
+  const params = new URLSearchParams({ range: String(range), ticker });
+  if (brokers.length) params.set("brokers", brokers.join(","));
+  if (mode === "replay") params.set("at", at);
+  const { data, error, isLoading } = useSWR<PayoffResponse>(`/api/payoff?${params}`, fetcher, {
+    refreshInterval: mode === "live" ? 5_000 : 0,
+    keepPreviousData: true,
+  });
+  const colorOf = useMemo(
+    () => new Map((data?.brokers ?? []).map((b, i) => [b.id, BROKER_COLORS[i % BROKER_COLORS.length]])),
+    [data?.brokers],
+  );
+  const p = data?.payoff;
+  const mapParams = new URLSearchParams({ ticker });
+  if (brokers.length) mapParams.set("brokers", brokers.join(","));
+  if (mode === "replay") mapParams.set("at", at);
+  if (p) mapParams.set("expiry", String(p.targetExpiryMs));
+  const map = useSWR<MarketMap>(chartView === "map" && p ? `/api/payoff/market?${mapParams}` : null, fetcher, {
+    refreshInterval: mode === "live" ? 15_000 : 0,
+    keepPreviousData: true,
+  });
+  const openMtm = (data?.legs ?? []).reduce((s, l) => s + l.mtm, 0);
+  const theta = useMemo(() => thetaView(data), [data]);
+
+  return (
+    <div className="flex flex-col gap-4">
+      <ErrorNote error={error} />
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
-        <Kpi loading={isLoading} label="Spot" value={num(data?.spot)} sub={data?.at ? `at ${data.at}` : "live"} />
+        <Kpi loading={isLoading} label={`${ticker} spot`} value={num(data?.spot)} sub={data?.at ? `at ${data.at}` : "live"} />
         <Kpi
           loading={isLoading}
           label="P&L (T+0)"
@@ -276,10 +359,10 @@ export function PayoffView() {
         <Kpi loading={isLoading} label="Vega" value={inr(p?.greeks.vega)} sub="₹ per 1% IV" valueClassName={pnlClass(p?.greeks.vega)} />
       </div>
 
-      <Card className="mt-4">
+      <Card>
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2">
           <div>
-            <CardTitle>Payoff curve</CardTitle>
+            <CardTitle>Payoff · {ticker}</CardTitle>
             <CardDescription>
               {chartView === "map"
                 ? "Today's candles, the payoff (P&L left to right) and open interest on one price axis. Hover for values; lines mark the key levels."
@@ -298,63 +381,12 @@ export function PayoffView() {
               </Badge>
             ))}
           </div>
-          <div className="flex w-full flex-wrap items-center gap-2">
-            {session && (
-              <>
-                <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={togglePlay} disabled={!session} aria-label={playing ? "Pause replay" : "Play day from open"}>
-                  {playing ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
-                  {playing ? "Pause" : "Play day"}
-                </Button>
-                <ToggleGroup
-                  type="single"
-                  variant="outline"
-                  size="sm"
-                  spacing={0}
-                  value={String(speed)}
-                  onValueChange={(v) => v && setSpeed(Number(v) as PlaySpeed)}
-                  aria-label="Replay speed in session minutes per step"
-                >
-                  {PLAY_SPEEDS.map((s) => (
-                    <ToggleGroupItem key={s} value={String(s)} className="px-2.5" title={`Advance ${s} minute${s > 1 ? "s" : ""} per step`}>
-                      {s}x
-                    </ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
-              </>
-            )}
-            <ToggleGroup type="single" variant="outline" size="sm" spacing={0} value={chartView} onValueChange={(v) => v && setChartView(v as "map" | "classic")}>
-              <ToggleGroupItem value="map" className="px-3">
-                Market map
-              </ToggleGroupItem>
-              <ToggleGroupItem value="classic" className="px-3">
-                Classic
-              </ToggleGroupItem>
-            </ToggleGroup>
-            {chartView === "map" && (
-              <>
-                <ToggleGroup type="multiple" variant="outline" size="sm" spacing={0} value={levelGroups} onValueChange={(v) => setLevelGroups(v as LevelGroup[])}>
-                  {LEVEL_GROUPS.map((g) => (
-                    <ToggleGroupItem key={g.id} value={g.id} className="px-3">
-                      {g.label}
-                    </ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
-                <ToggleGroup type="single" variant="outline" size="sm" spacing={0} value={oiMode} onValueChange={(v) => v && setOiMode(v as OiMode)}>
-                  <ToggleGroupItem value="oi" className="px-3">
-                    OI
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="chg" className="px-3">
-                    OI change
-                  </ToggleGroupItem>
-                </ToggleGroup>
-                {map.data?.notes.map((n) => (
-                  <span key={n} className="text-xs text-amber-500">
-                    {n}
-                  </span>
-                ))}
-              </>
-            )}
-          </div>
+          {chartView === "map" &&
+            map.data?.notes.map((n) => (
+              <span key={n} className="text-xs text-amber-500">
+                {n}
+              </span>
+            ))}
         </CardHeader>
         <CardContent>
           {p && data?.spot && chartView === "map" ? (
@@ -365,23 +397,23 @@ export function PayoffView() {
             <Skeleton className="h-96 w-full" />
           ) : (
             <div className="flex h-96 flex-col items-center justify-center gap-1 text-sm text-muted-foreground">
-              <span>No trades {data?.at ? `at ${data.at}` : "today"} for this underlying.</span>
+              <span>No trades {data?.at ? `at ${data.at}` : "today"} for {ticker}.</span>
               {mode === "live" && data?.sessionRange && <span>Press “Play day” or switch to “Replay today” to scrub through today&apos;s session.</span>}
             </div>
           )}
         </CardContent>
       </Card>
 
-      <Card className="mt-4">
+      <Card>
         <CardHeader>
-          <CardTitle>Open legs</CardTitle>
+          <CardTitle>Open legs · {ticker}</CardTitle>
           <CardDescription>{data?.legs.length ?? 0} legs across the selected accounts</CardDescription>
         </CardHeader>
         <CardContent>
           <LegsTable data={data} colorOf={colorOf} />
         </CardContent>
       </Card>
-    </>
+    </div>
   );
 }
 

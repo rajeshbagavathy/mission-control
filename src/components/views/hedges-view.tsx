@@ -368,7 +368,11 @@ function AccountPlan({ account: a, buffer, autoClose }: { account: HedgeAccountV
     <Card size="sm">
       <CardHeader>
         <CardTitle className="flex items-center justify-between gap-2">
-          {a.alias}
+          <span>
+            {a.alias}
+            {a.ticker && <span className="ml-2 text-sm font-normal text-muted-foreground">{a.ticker}</span>}
+            {a.mixedIndex && <span className="ml-2 text-sm font-normal text-amber-400">mixed indexes</span>}
+          </span>
           <span className="text-sm font-normal text-muted-foreground tabular-nums">
             {a.hedgeLotsUsed} / {cap} hedge lots
           </span>

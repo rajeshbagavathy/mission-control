@@ -12,9 +12,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { IndexPayoffStack } from "@/components/views/index-payoff-stack";
 import { MarketMapChart } from "@/components/views/market-map";
 import { STATUS_STYLE, UtilBar } from "@/components/views/overview-view";
 import { thetaView } from "@/components/views/payoff-view";
+import { groupAccountsByIndex } from "@/lib/analytics/index-book";
+import { istDate } from "@/lib/analytics/time";
 import { RiskLine } from "@/components/views/risk-line";
 import { AutoActivateStrip } from "@/components/views/auto-activate-strip";
 import { SlotsLine } from "@/components/views/slots-line";
@@ -58,21 +61,15 @@ export function SummaryView() {
   });
   const marketOpen = !!overview.data?.marketOpen;
   const [payoffBrokers, setPayoffBrokers] = useState<string[]>([]);
-  const payoffParams = new URLSearchParams({ range: "2" });
-  if (payoffBrokers.length) payoffParams.set("brokers", payoffBrokers.join(","));
-  const payoff = useSWR<PayoffResponse>(`/api/payoff?${payoffParams}`, fetcher, {
-    refreshInterval: marketOpen ? 10_000 : 0,
-    keepPreviousData: true,
-  });
-  const p = payoff.data?.payoff;
-  const mapParams = new URLSearchParams();
-  if (payoff.data?.ticker) mapParams.set("ticker", payoff.data.ticker);
-  if (payoffBrokers.length) mapParams.set("brokers", payoffBrokers.join(","));
-  if (p) mapParams.set("expiry", String(p.targetExpiryMs));
-  const map = useSWR<MarketMap>(payoff.data?.ticker && p ? `/api/payoff/market?${mapParams}` : null, fetcher, {
-    refreshInterval: marketOpen ? 15_000 : 0,
-    keepPreviousData: true,
-  });
+  const indexGroups = useMemo(() => {
+    const data = overview.data;
+    if (!data) return [];
+    return groupAccountsByIndex(
+      data.brokers.map((b) => ({ id: b.id, alias: b.alias })),
+      data.executions.map((e) => ({ broker: e.brokerId, ticker: e.ticker, name: e.name, creation_ts: e.entryTime })),
+      istDate(),
+    );
+  }, [overview.data]);
   const slippage = useSWR<SlippageReport>("/api/slippage?days=1", fetcher, {
     refreshInterval: marketOpen ? 60_000 : 0,
     keepPreviousData: true,
@@ -121,8 +118,6 @@ export function SummaryView() {
   const slip = slippage.data?.totals;
   const refreshAll = () => {
     void overview.mutate();
-    void payoff.mutate();
-    void map.mutate();
     void slippage.mutate();
     void retries.mutate();
     void risk.mutate();
@@ -225,14 +220,21 @@ export function SummaryView() {
             ))}
       </div>
 
-      <PayoffCard
-        data={payoff.data}
-        map={map.data}
-        loading={payoff.isLoading}
-        brokers={payoffBrokers}
-        onBrokers={setPayoffBrokers}
-        className="mt-4"
-      />
+      <div className="mt-4">
+        <IndexPayoffStack
+          groups={indexGroups}
+          renderGroup={(group) => (
+            <PayoffCard
+              ticker={group.ticker}
+              aliases={group.aliases}
+              brokerIds={group.brokerIds ?? []}
+              marketOpen={marketOpen}
+              brokers={payoffBrokers}
+              onBrokers={setPayoffBrokers}
+            />
+          )}
+        />
+      </div>
 
       <Attention data={data} incidents={incidents} riskAlerts={risk.data?.alerts ?? []} aliasOf={aliasOf} colorOf={colorOf} />
 
@@ -302,6 +304,8 @@ function AccountCard({
               <span className="truncate">{b.alias}</span>
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+              {b.ticker && <span className="font-medium text-foreground">{b.ticker}</span>}
+              {b.mixedIndex && <span className="text-amber-400">mixed indexes</span>}
               <span>{b.brokerType}</span>
               <StatusDot ok={b.brokerLoggedIn} label="AlgoTest" />
               <StatusDot ok={b.brokerApi.ok} label="API" title={b.brokerApi.error ?? undefined} />
@@ -352,32 +356,51 @@ function AccountCard({
 }
 
 function PayoffCard({
-  data,
-  map,
-  loading,
+  ticker,
+  aliases,
+  brokerIds,
+  marketOpen,
   brokers,
   onBrokers,
-  className,
 }: {
-  data: PayoffResponse | undefined;
-  map: MarketMap | undefined;
-  loading: boolean;
+  ticker: string;
+  aliases: string[];
+  brokerIds: string[];
+  marketOpen: boolean;
   brokers: string[];
   onBrokers: (ids: string[]) => void;
-  className?: string;
 }) {
+  const scoped = brokers.length ? brokerIds.filter((id) => brokers.includes(id)) : brokerIds;
+  const payoffParams = new URLSearchParams({ range: "2", ticker });
+  if (scoped.length) payoffParams.set("brokers", scoped.join(","));
+  const payoff = useSWR<PayoffResponse>(scoped.length ? `/api/payoff?${payoffParams}` : null, fetcher, {
+    refreshInterval: marketOpen ? 10_000 : 0,
+    keepPreviousData: true,
+  });
+  const data = payoff.data;
   const p = data?.payoff;
+  const mapParams = new URLSearchParams({ ticker });
+  if (scoped.length) mapParams.set("brokers", scoped.join(","));
+  if (p) mapParams.set("expiry", String(p.targetExpiryMs));
+  const map = useSWR<MarketMap>(p ? `/api/payoff/market?${mapParams}` : null, fetcher, {
+    refreshInterval: marketOpen ? 15_000 : 0,
+    keepPreviousData: true,
+  });
   const theta = thetaView(data);
   const openMtm = (data?.legs ?? []).reduce((s, l) => s + l.mtm, 0);
+  const loading = payoff.isLoading;
   return (
-    <Card className={className}>
+    <Card>
       <CardHeader>
-        <CardTitle>Payoff{data?.ticker ? ` · ${data.ticker}` : ""}</CardTitle>
+        <CardTitle>
+          Payoff · {ticker}
+          <span className="ml-2 text-sm font-normal text-muted-foreground">{aliases.join(", ")}</span>
+        </CardTitle>
         <CardDescription className="flex flex-wrap items-center gap-2">
           <span>
             Today&apos;s candles, payoff and open interest on one price axis, ±2% of spot · {data?.legs.length ?? 0} legs
           </span>
-          <BrokerFilter brokers={data?.brokers ?? []} value={brokers} onChange={onBrokers} />
+          <BrokerFilter brokers={data?.brokers.filter((b) => brokerIds.includes(b.id)) ?? []} value={brokers} onChange={onBrokers} />
         </CardDescription>
         <DetailsLink href="/payoff" />
       </CardHeader>
@@ -400,7 +423,7 @@ function PayoffCard({
         </div>
         <div className="min-w-0 flex-1">
           {p && data?.spot ? (
-            <MarketMapChart payoff={data} map={map} groups={ALL_LEVELS} oiMode="oi" height={480} />
+            <MarketMapChart payoff={data} map={map.data} groups={ALL_LEVELS} oiMode="oi" height={480} />
           ) : loading ? (
             <Skeleton className="h-[480px] w-full" />
           ) : (
@@ -651,6 +674,7 @@ function StrategiesCard({
                 <TableRow>
                   <TableHead>Entry</TableHead>
                   <TableHead>Exit</TableHead>
+                  <TableHead>Index</TableHead>
                   <TableHead>Strategy</TableHead>
                   {brokers.map((b) => (
                     <TableHead key={b.id} className="text-right">
@@ -668,6 +692,7 @@ function StrategiesCard({
                   <TableRow key={r.strategy}>
                     <TableCell className="tabular-nums">{r.entry}</TableCell>
                     <TableCell className="tabular-nums text-muted-foreground">{r.exit || "—"}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{r.ticker}</TableCell>
                     <TableCell className="max-w-80 truncate font-mono text-xs" title={r.strategy}>
                       {shortName(r.strategy)}
                     </TableCell>

@@ -91,7 +91,7 @@ function AccountsCard({ data }: { data: RiskReport }) {
       <CardHeader>
         <CardTitle>By account</CardTitle>
         <CardDescription>
-          Largest loss from here within a {data.moves.at(-1)}% move, every index moving together. Flagged when it reaches {data.alertPct}% of the
+          Largest loss from here within a {data.moves.at(-1)}% move on that account&apos;s own index. Flagged when it reaches {data.alertPct}% of the
           account&apos;s capital.
         </CardDescription>
       </CardHeader>

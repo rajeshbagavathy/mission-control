@@ -232,6 +232,8 @@ export function ActivateView() {
                 <CardDescription className="mt-1">
                   {preview.strategies.length} strategies found on AlgoTest
                   {preview.uncheckedCount > 0 && ` · ${preview.uncheckedCount} unchecked in the portfolio and left out`}
+                  {preview.strategies.length > 0 &&
+                    ` · ${[...new Set(preview.strategies.map((s) => s.underlying))].join(", ")}`}
                 </CardDescription>
               </div>
               {!preview.windowOpen && (

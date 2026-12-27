@@ -106,6 +106,10 @@ function AccountCard({ account: a, color, showClosed }: { account: Account; colo
         <CardTitle className="flex flex-wrap items-center gap-2">
           <span className="size-2.5 rounded-full" style={{ background: color }} />
           {a.alias}
+          {(() => {
+            const tickers = [...new Set(a.rows.map((r) => r.contract?.split("|")[0]).filter(Boolean))];
+            return tickers.length ? <span className="text-sm font-normal text-muted-foreground">{tickers.join(", ")}</span> : null;
+          })()}
           {a.carryovers.length > 0 && (
             <Badge className="bg-rose-600 text-white">
               {a.carryovers.length} carried over from an earlier day{a.carryovers.some((c) => !c.verified) && " (AlgoTest history)"}

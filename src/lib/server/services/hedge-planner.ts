@@ -1,6 +1,9 @@
 import "server-only";
 
 import type { AlgoBroker, ExecutableStrategy, Execution, ExecutionLeg } from "@/lib/algotest/types";
+import { hedgeStrategiesNotReady as hedgeChecksNotReady } from "@/lib/analytics/hedge-ready";
+import { hedgeDte } from "@/lib/analytics/hedge-dte";
+import { accountIndex, extraHedgeTicker, hedgeStrategyName as namedHedgeStrategy, hedgeStrategyNamesFor, strikeStep } from "@/lib/analytics/index-book";
 import { filled, legSign } from "@/lib/analytics/positions";
 import { addDays, istDate, istMinute, istToMs } from "@/lib/analytics/time";
 import { getBrokers, getExecutionInfo, getLiveExecutions, getStrategyExecutionConfig, squareOffExecutions } from "@/lib/server/algotest/client";
@@ -83,9 +86,7 @@ export function tradesExpiryToday(brokerId: string, executions: Execution[]): bo
   const today = istDate();
   const mine = executions.filter((e) => e.broker === brokerId && e.creation_ts.slice(0, 10) === today && !HEDGE_NAME.test(e.name));
   if (!mine.length) return null;
-  return mine.some((e) =>
-    e.legs.length ? e.legs.some((l) => l.expiry_date.slice(0, 10) === today) : /_dte0(_|$)/.test(e.name),
-  );
+  return mine.some((e) => hedgeDte({ ticker: e.ticker, name: e.name, expiryDates: e.legs.map((l) => l.expiry_date), today }) === 0);
 }
 
 /** Settings limit (else the default), 25% more on a day with no expiry traded. */
@@ -353,7 +354,7 @@ export function splitHedgeLots(lots: number, first: boolean, maxBatches = MAX_HE
   return out;
 }
 
-export const hedgeStrategyName = (ticker: string, dte: number) => `${ticker} HEDGE ${dte === 0 ? "EXPIRY" : "NON-EXPIRY"}`;
+export const hedgeStrategyName = namedHedgeStrategy;
 
 export interface Measurement {
   kind: "unhedged" | "hedged";
@@ -560,11 +561,11 @@ async function slotsFor(brokerId: string, executions: Execution[], cache: Record
 const hhmm = (ms: number) => istMinute(ms).slice(11);
 
 function dteOf(slot: Slot, executions: Execution[]): number | null {
-  const named = /dte(\d+)/i.exec(slot.name) ?? /(\d+)dte/i.exec(slot.name);
-  if (named) return Number(named[1]);
   const today = istDate();
-  const leg = executions.filter((e) => e.ticker === slot.ticker && !HEDGE_NAME.test(e.name)).flatMap((e) => e.legs)[0];
-  return leg ? (leg.expiry_date.slice(0, 10) === today ? 0 : 1) : null;
+  const expiryDates = executions
+    .filter((e) => e.ticker === slot.ticker && !HEDGE_NAME.test(e.name))
+    .flatMap((e) => e.legs.map((l) => l.expiry_date));
+  return hedgeDte({ ticker: slot.ticker, name: slot.name, expiryDates, today });
 }
 
 function log(acc: HedgeAccount, text: string, level: "info" | "warn" = "info") {
@@ -939,7 +940,7 @@ async function estimateHedged(acc: HedgeAccount, today: Execution[]): Promise<He
 
   const expiryDay = sells[0].expiry_date.slice(0, 10) === istDate();
   const offsets = await recentHedgeOffsets(exec.ticker, expiryDay, today);
-  const step = exec.ticker === "SENSEX" ? 100 : 50;
+  const step = strikeStep(exec.ticker);
   const strikeAt = (f: number) => Math.round((spot * f) / step) * step;
   const oneLot = (l: ExecutionLeg): OpenLeg => ({ ticker: exec.ticker, leg: { ...l, quantity: l.lot_size, entry_trade: null, exit_trade: null } });
   const buy = (option: "CE" | "PE", strike: number): OpenLeg =>
@@ -1526,7 +1527,12 @@ export async function placeExtraHedge(brokerId: string, lots: number, entry: str
   if (batchLots <= 0) return { placed: false, detail: `no room: ${liveLots}/${limit} live hedge lots` };
 
   const expiry = tradesExpiryToday(b._id, today);
-  const strategyName = hedgeStrategyName("NIFTY", expiry === false ? 1 : 0);
+  let strategyName: string;
+  try {
+    strategyName = hedgeStrategyName(extraHedgeTicker(b._id, today, date), expiry === false ? 1 : 0);
+  } catch (err) {
+    return { placed: false, detail: err instanceof Error ? err.message : String(err) };
+  }
   const { funds } = await accountFunds(b);
   const f = funds?.available ?? null;
   if (f === null || f <= 0) return { placed: false, detail: "no free margin to pay for hedge" };
@@ -1636,7 +1642,7 @@ export async function placeReactiveHedgeForBroker(
   }
   const expiry = tradesExpiryToday(b._id, today);
   const dte = expiry === false ? 1 : 0;
-  const strategyName = hedgeStrategyName(opts.ticker || "NIFTY", dte);
+  const strategyName = hedgeStrategyName(opts.ticker || extraHedgeTicker(b._id, today, date), dte);
   const { funds } = await accountFunds(b);
   const f = funds?.available ?? null;
   if (f === null || f <= 0) return { placed: false, detail: "no free margin to pay for hedge" };
@@ -1714,6 +1720,8 @@ export interface HedgeAccountView extends HedgeAccount {
   openLots: number;
   spareCover: number;
   hedgeLotsUsed: number;
+  ticker: string | null;
+  mixedIndex: boolean;
   forecast: ForecastRow[];
   firstShortfall: string | null; // "HH:mm" of the first entry that won't fit
   earlyClosePreview: EarlyClosePlan | null; // what closing early would do for that entry, at today's prices
@@ -1789,6 +1797,7 @@ export async function hedgeOverview(): Promise<{ mode: HedgeMode; date: string; 
             }
           }
         }
+        const book = accountIndex(b._id, today, date);
         return {
           ...acc,
           brokerType: b.broker.replace("Broker.", ""),
@@ -1797,6 +1806,8 @@ export async function hedgeOverview(): Promise<{ mode: HedgeMode; date: string; 
           openLots: slots.filter((s) => s.open).reduce((sum, s) => sum + s.lots, 0),
           spareCover: spareCover(acc, viewMode, slots),
           hedgeLotsUsed: used,
+          ticker: book.ticker,
+          mixedIndex: book.mixed,
           forecast,
           firstShortfall,
           earlyClosePreview,
@@ -1808,20 +1819,20 @@ export async function hedgeOverview(): Promise<{ mode: HedgeMode; date: string; 
 
 /** Names of hedge strategies that are missing, or found but without a saved Edit Execution config. */
 export function hedgeStrategiesNotReady(checks: HedgeStrategyCheck[]): string[] {
-  return checks.filter((s) => !s.found || s.configSaved !== true).map((s) => (!s.found ? `${s.name} (not found)` : `${s.name} (execution config not saved)`));
+  return hedgeChecksNotReady(checks);
 }
 
-/** Refuse to activate trading strategies unless every hedge strategy is saved and ready in AlgoTest. */
-export async function assertHedgeStrategiesReady(): Promise<void> {
-  const missing = hedgeStrategiesNotReady(await hedgeStrategyChecks());
+/** Refuse to activate trading strategies unless the needed hedge strategies are saved and ready in AlgoTest. */
+export async function assertHedgeStrategiesReady(tickers?: string[] | null): Promise<void> {
+  const missing = hedgeStrategiesNotReady(await hedgeStrategyChecks(tickers));
   if (missing.length) {
     throw new Error(`Hedge strategies are not ready in AlgoTest, so strategies were not activated: ${missing.join("; ")}`);
   }
 }
 
-/** Whether the four hedge strategies exist and have an execution config saved (needed to activate). */
-export async function hedgeStrategyChecks(): Promise<HedgeStrategyCheck[]> {
-  const names = ["NIFTY", "SENSEX"].flatMap((t) => [hedgeStrategyName(t, 0), hedgeStrategyName(t, 1)]);
+/** Whether the hedge strategies for these indexes exist and have an execution config saved. */
+export async function hedgeStrategyChecks(tickers?: string[] | null): Promise<HedgeStrategyCheck[]> {
+  const names = hedgeStrategyNamesFor(tickers);
   return Promise.all(
     names.map(async (name) => {
       const s = await hedgeStrategy(name).catch(() => null);

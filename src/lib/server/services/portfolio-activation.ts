@@ -266,10 +266,6 @@ export async function activatePortfolio(
   try {
     if (!deployWindowOpen()) throw new Error("AlgoTest only accepts activations between 08:00 and 15:40 IST.");
 
-    // Hedges are the only way a short entry gets margin. Do not activate sells if those strategies are not saved.
-    const { assertHedgeStrategiesReady } = await import("@/lib/server/services/hedge-planner");
-    await assertHedgeStrategiesReady();
-
     const logins = await ensureBrokersLoggedIn(brokerIds, { force: true });
     const failedLogin = logins.filter((r) => !r.ok);
     if (failedLogin.length) {
@@ -278,6 +274,10 @@ export async function activatePortfolio(
 
     // Recomputed here so anything activated since the preview is still skipped.
     const preview = await previewActivation(portfolioId, ratios);
+    // Hedges are the only way a short entry gets margin. Check the hedge pair for this portfolio's index.
+    const { assertHedgeStrategiesReady } = await import("@/lib/server/services/hedge-planner");
+    const { portfolioTickers } = await import("@/lib/analytics/index-book");
+    await assertHedgeStrategiesReady(portfolioTickers(preview.strategies));
     const selected = preview.accounts.filter((a) => brokerIds.includes(a.id));
     if (!selected.length) throw new Error("Select at least one account.");
     const loggedOut = selected.filter((a) => !a.loggedIn).map((a) => a.alias);

@@ -9,6 +9,7 @@ import { insertMarginSnapshots, upsertExecutions } from "@/lib/server/db";
 import { accountFunds, type FundsSource } from "@/lib/server/services/funds";
 import { marginFor, openLegs, utilizationTimeline, type MarginBreakdown, type UtilizationPoint } from "@/lib/server/services/margin";
 import { retryTransient } from "@/lib/server/retry";
+import { accountIndex } from "@/lib/analytics/index-book";
 import { getMarks, type Marks } from "@/lib/server/services/quotes";
 import { reconcile, type BrokerReconciliation } from "@/lib/server/services/reconcile";
 import { getSettings } from "@/lib/server/services/settings";
@@ -36,6 +37,8 @@ export interface BrokerSummary {
   activeExecutions: number;
   executionsToday: number;
   errorsToday: number;
+  ticker: string | null;
+  mixedIndex: boolean;
   mtm: number;
   realized: number;
   riskLimits: { stopLoss: number | null; target: number | null };
@@ -150,6 +153,8 @@ export async function buildOverview(): Promise<Overview> {
         activeExecutions: mine.filter((e) => e.legs.some((l) => isLegOpen(l))).length,
         executionsToday: mine.length,
         errorsToday: mine.filter((e) => e.status === "StrategyStatus.Error").length,
+        ticker: accountIndex(b._id, executions, today).ticker,
+        mixedIndex: accountIndex(b._id, executions, today).mixed,
         mtm: mine.reduce((s, e) => s + executionPnl(e, marks.ltp), 0),
         realized: mine.reduce((s, e) => s + e.legs.reduce((t, l) => t + legRealizedPnl(l), 0), 0),
         riskLimits: { stopLoss: config?.StopLoss ?? null, target: config?.Target ?? null },

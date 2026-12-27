@@ -14,7 +14,7 @@ import { getSettings } from "@/lib/server/services/settings";
 /**
  * Positioning: every open leg repriced (Black-76 at today's implied vol, vol held flat) as the index
  * moves, with each leg's live AlgoTest SL applied - a leg whose price crosses its SL on the way is
- * taken out at the SL. Moves are applied to every index together (NIFTY and SENSEX move as one).
+ * taken out at the SL. Per-ticker cards reprice that index on its own; the account table uses each account's own book.
  * Strategy-level MTM locks are left out, so losses here are the pessimistic side.
  */
 
