@@ -1,7 +1,7 @@
 import "server-only";
 
 import { istDate, istMinute } from "@/lib/analytics/time";
-import type { PortfolioStrategy } from "@/lib/algotest/types";
+import type { Execution, PortfolioStrategy } from "@/lib/algotest/types";
 import {
   AlgoApiError,
   getBrokers,
@@ -117,6 +117,18 @@ export function defaultLotRatio(algoBrokerType: string): number {
 
 const hhmm = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
 
+/** A cancelled AlgoTest execution that never filled can be activated again later the same day. */
+function entered(execution: Execution): boolean {
+  return (execution.legs ?? []).some((leg) => !!leg.entry_trade || leg.status === 1 || leg.status === 2);
+}
+
+function countsAsActivatedToday(execution: Execution, today: string): boolean {
+  if (execution.creation_ts.slice(0, 10) !== today) return false;
+  if (execution.status === "StrategyStatus.Error" || execution.status === "Error") return false;
+  if ((execution.status === "StrategyStatus.Stopped" || execution.status === "Stopped") && !entered(execution)) return false;
+  return true;
+}
+
 export function deployWindowOpen(): boolean {
   const [h, m] = istMinute().slice(11).split(":").map(Number);
   const mins = h * 60 + m;
@@ -185,9 +197,7 @@ export async function previewActivation(portfolioId: string, ratios: Record<stri
     }));
 
   const activeToday = new Set(
-    executions
-      .filter((e) => e.creation_ts.slice(0, 10) === today && e.status !== "StrategyStatus.Error")
-      .map((e) => `${e.strategy_id}|${e.broker}`),
+    executions.filter((e) => countsAsActivatedToday(e, today)).map((e) => `${e.strategy_id}|${e.broker}`),
   );
 
   const checked = portfolio.strategies.filter((s) => s.checked);
